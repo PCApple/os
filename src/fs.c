@@ -1,1036 +1,1002 @@
 #include "include/fs.h"
+#include "include/strings.h"
+#include "include/block_cache.h"
+#include "include/disk.h"
 
+#if !__STDC_HOSTED__
+#include "include/scheduler.h"
+#define FS_FD_TABLES (MAX_TASKS + 1)
+#else
+#define FS_FD_TABLES 1
+#endif
 
-static void* fs_ptr; // pointer to the start of the filesystem in memory
+#define FD_OPEN 1
 
-static fd_table_t fd_table[MAX_NUM_THREADS]; // global file descriptor table
+/* One cache-backed filesystem is active at a time. */
+static uint8_t initialized;
+static fd_table_t fd_tables[FS_FD_TABLES];
+/* An unlinked inode whose blocks still need to be reclaimed after an I/O error. */
+static int pending_unlink = -1;
 
-
-// -------------------------------- internal helper functions --------------------------------//
-
-/*
-    returns a pointer to the a free data block and marks it as used in the block bitmap and decrements n_free_blocks in the superblock
-    returns NULL if no free block is available
-*/
-
-void* allocate_block(){
-    if (((superblock_t*)fs_ptr)->n_free_blocks <= 0) {
-        return NULL; // no free blocks
-    }
-    block_bitmap_t* bb = (block_bitmap_t*)((uint8_t*)fs_ptr + BLOCK_SIZE + INODE_BLOCKS * BLOCK_SIZE);
-    superblock_t* sb = (superblock_t*)fs_ptr;
-    for (uint32_t byte_idx = 0; byte_idx < sizeof(bb->bitmap); byte_idx++) {
-        if (bb->bitmap[byte_idx] != 0xFF) {
-            for (uint8_t bit_idx = 0; bit_idx < 8; bit_idx++) {
-                if (!(bb->bitmap[byte_idx] & (1 << bit_idx))) {
-                    bb->bitmap[byte_idx] |= (1 << bit_idx); // mark it as used
-                    uint32_t block_num = byte_idx * 8 + bit_idx;
-                    sb->n_free_blocks--;
-                    char* block_addr = (char*)fs_ptr + BLOCK_SIZE + INODE_BLOCKS * BLOCK_SIZE + BLOCK_BITMAP_BLOCKS * BLOCK_SIZE + block_num * BLOCK_SIZE;
-                    memset(block_addr, 0, BLOCK_SIZE); // zero out the block
-                    return (void*)  block_addr;
-                }
-            }
-        }
-    } 
-    return NULL; // no free block found
+static unsigned fs_current_table(void) {
+#if !__STDC_HOSTED__
+    if (scheduler.current) return 1 + (unsigned)(scheduler.current - tcb_array);
+#endif
+    return 0;
 }
-int deallocate_block(void* block_addr) {
-    superblock_t* sb = (superblock_t*)fs_ptr;
-    block_bitmap_t* bb = sb->block_bitmap_start;
-    uint32_t block_num = (block_addr - sb->data_blocks_start) / BLOCK_SIZE;
-    uint32_t byte_idx = block_num / 8;
-    uint8_t bit_idx = block_num % 8;
-    uint8_t bits = bb->bitmap[byte_idx];
-    if (bits & (1 << bit_idx)) {
-        bb->bitmap[byte_idx] &= ~(1 << bit_idx); // mark it as free
-        sb->n_free_blocks++;
-        memset(block_addr, 0, BLOCK_SIZE);
-        return 0;
+
+#if !__STDC_HOSTED__
+static void fs_restore_interrupts(uint32_t *flags) {
+    __asm__ volatile ("pushl %0; popfl" : : "r"(*flags) : "memory", "cc");
+}
+#define FS_GUARD \
+    uint32_t irq_flags __attribute__((cleanup(fs_restore_interrupts))); \
+    __asm__ volatile ("pushfl; popl %0; cli" : "=r"(irq_flags) : : "memory")
+#else
+#define FS_GUARD ((void)0)
+#endif
+
+/* Pin only blocks whose contents must survive another cache acquisition. */
+static int fs_pin(cache_block_t *block) {
+    int was_locked = block->flag_bits & LOCKED_FLAG;
+    block->flag_bits |= LOCKED_FLAG;
+    return was_locked;
+}
+
+static void fs_unpin(cache_block_t *block, int was_locked) {
+    if (!was_locked) block->flag_bits &= ~LOCKED_FLAG;
+    cache_release(block);
+}
+
+/* Set or clear one allocation bit relative to the supplied bitmap start.
+ * A set bit means reserved/allocated; return -1 on invalid input or cache failure.
+ * Dirty data is written later by the cache's flush or eviction path. */
+int bitmap_set(uint32_t block_num, uint32_t block_bitmap_start, int set)
+{
+    if (set < 0 || set > 1) {
+        return -1;
+    }
+    uint32_t bits_per_block = BLOCK_SIZE * 8;
+
+    uint32_t bitmap_block =
+        block_num / bits_per_block;
+
+    uint32_t bit =
+        block_num % bits_per_block;
+
+    cache_block_t *block =
+        cache_get(block_bitmap_start + bitmap_block);
+
+    if (!block) {
+        return -1;
+    }
+
+    uint8_t *bitmap = (uint8_t *)block->data;
+
+    if (set) {
+        bitmap[bit / 8] |= (1 << (bit % 8));
     } else {
-        return -1; // block was already free
+        bitmap[bit / 8] &= ~(1 << (bit % 8));
     }
+
+    cache_mark_dirty(block);
+    cache_release(block);
+
+    return 0;
 }
-dir_entry_t* find_dir_entry(inode_t* dir_inode, const char* filename) {
-    if (dir_inode->type != FILE_TYPE_DIRECTORY) {
-        return NULL; // not a directory
+int bitmap_read(uint32_t block_num, uint32_t block_bitmap_start)
+{
+    uint32_t bits_per_block = BLOCK_SIZE * 8;
+
+    uint32_t bitmap_block =
+        block_num / bits_per_block;
+
+    uint32_t bit =
+        block_num % bits_per_block;
+
+    cache_block_t *block =
+        cache_get(block_bitmap_start + bitmap_block);
+
+    if (!block) {
+        return -1;
     }
-    // check direct pointers
-    for (int i = 0; i < N_DIRECT_POINTERS; i++) {
-        if (dir_inode->location.direct_pointers[i] == NULL) {
-            return NULL; // no data blocks
-        }
-        dir_entry_t* entries = (dir_entry_t*)dir_inode->location.direct_pointers[i]; // assuming single block for simplicity
-        uint32_t entry_idx = 0;
-        while (entries[entry_idx].filename[0] != '\0') {
-            if (strcmp(entries[entry_idx].filename, filename) == 0) {
-                return &entries[entry_idx];
-            }
-            entry_idx++;
-        }
-    
-    }
-    // check indirect pointers
-    for (int i = 0; i < N_INDIRECT_POINTERS; i++) {
-        if (dir_inode->location.indirect_pointer[i] == NULL) {
-            return NULL; // no indirect blocks
-        }
-        void** indirect_block = (void**)dir_inode->location.indirect_pointer[i];
-        for (int j = 0; j < DIRECT_BLOCKS_PER_INDIRECT_BLOCK; j++) {
-            if (indirect_block[j] == NULL) {
-                return NULL; // no data blocks
-            }
-            dir_entry_t* entries = (dir_entry_t*)indirect_block[j];
-            uint32_t entry_idx = 0;
-            while (entries[entry_idx].filename[0] != '\0' || entry_idx < ENTRIES_PER_DIR_BLOCK) {
-                if (strcmp(entries[entry_idx].filename, filename) == 0) {
-                    return &entries[entry_idx];
-                }
-                entry_idx++;
-            }
-        }
-    }
-    // check double indirect pointers
-    for (int i = 0; i < N_DOUBLE_INDIRECT_POINTERS; i++) {
-        if (dir_inode->location.double_indirect_pointer[i] == NULL) {
-            return NULL; // no double indirect blocks
-        }
-        void*** double_indirect_block = (void***)dir_inode->location.double_indirect_pointer[i];
-        for (int j = 0; j < DIRECT_BLOCKS_PER_INDIRECT_BLOCK; j++) {
-            if (double_indirect_block[j] == NULL) {
-                return NULL; // no indirect blocks
-            }
-            void** indirect_block = (void**)double_indirect_block[j];
-            for (int k = 0; k < DIRECT_BLOCKS_PER_INDIRECT_BLOCK; k++) {
-                if (indirect_block[k] == NULL) {
-                    return NULL; // no data blocks
-                }
-                dir_entry_t* entries = (dir_entry_t*)indirect_block[k];
-                uint32_t entry_idx = 0;
-                while (entries[entry_idx].filename[0] != '\0' || entry_idx < ENTRIES_PER_DIR_BLOCK) {
-                    if (strcmp(entries[entry_idx].filename, filename) == 0) {
-                        return &entries[entry_idx];
-                    }
-                    entry_idx++;
-                }
-            }
-        }
-    }
-    return NULL; // not found
+
+    uint8_t *bitmap = (uint8_t *)block->data;
+
+    int value = (bitmap[bit / 8] & (1 << (bit % 8))) != 0;
+
+    cache_release(block);
+
+    return value;
 }
-inode_t* get_parent_dir_inode(const char* path){
-    superblock_t* sb = (superblock_t*)fs_ptr;
-    uint32_t len = strlen(path);
-    uint32_t path_idx = 1;
-    inode_t* curr_dir = &((inode_t*)(sb->inodes_start))[sb->root_inode_index];
-    inode_t* parent_dir = NULL;
-    while (path_idx < strlen(path)) {
-        if (curr_dir->type != FILE_TYPE_DIRECTORY) {
-            return NULL; // not a directory
+typedef struct {
+    uint32_t block;
+    unsigned slot;
+    uint16_t inode;
+} dir_match_t;
+
+/* Search in directory order, distinguishing absence from an I/O error. */
+static int fs_find_dir_entry(uint32_t number, unsigned depth, const char *name,
+                             dir_match_t *match) {
+    if (!number) return 1;
+    cache_block_t *block = cache_get(number);
+    if (!block) return -1;
+    if (depth == 0) {
+        dir_entry_t *entries = (dir_entry_t *)block->data;
+        for (unsigned i = 0; i < ENTRIES_PER_DIR_BLOCK; i++) {
+            if (strcmp(entries[i].filename, name) == 0) {
+                *match = (dir_match_t){number, i, entries[i].inode_index};
+                cache_release(block);
+                return 0;
+            }
         }
-        char name[MAX_FILENAME_LEN + 1];
+        cache_release(block);
+        return 1;
+    }
+    uint32_t pointers[POINTERS_PER_BLOCK];
+    memcpy(pointers, block->data, BLOCK_SIZE);
+    cache_release(block);
+    for (unsigned i = 0; i < POINTERS_PER_BLOCK; i++) {
+        int result = fs_find_dir_entry(pointers[i], depth - 1, name, match);
+        if (result != 1) return result;
+    }
+    return 1;
+}
+
+static uint32_t *fs_pointer_roots(location_t *location, unsigned depth) {
+    if (depth == 0) return location->direct_pointers;
+    if (depth == 1) return location->indirect_pointer;
+    return location->double_indirect_pointer;
+}
+
+static unsigned fs_root_count(unsigned depth) {
+    if (depth == 0) return N_DIRECT_POINTERS;
+    if (depth == 1) return N_INDIRECT_POINTERS;
+    return N_DOUBLE_INDIRECT_POINTERS;
+}
+
+static int fs_find_in_dir(inode_t *dir, const char *name, dir_match_t *match) {
+    if (!dir || dir->type != FILE_TYPE_DIRECTORY || !name || !name[0]) return -1;
+    location_t location = dir->location;
+    for (unsigned depth = 0; depth <= 2; depth++) {
+        uint32_t *roots = fs_pointer_roots(&location, depth);
+        for (unsigned i = 0; i < fs_root_count(depth); i++) {
+            int result = fs_find_dir_entry(roots[i], depth, name, match);
+            if (result != 1) return result;
+        }
+    }
+    return 1;
+}
+
+int fs_lookup_dir_entry_inode_index(inode_t *dir, const char *name) {
+    dir_match_t match;
+    return fs_find_in_dir(dir, name, &match) == 0 ? match.inode : -1;
+}
+/* Resolve the containing directory of an absolute path, e.g. /a/b -> /a.
+ * All components must be nonempty and fit MAX_FILENAME_LEN; the final name is
+ * validated but need not exist. Root-only and trailing-slash paths are rejected.
+ * On success, return 0 and transfer the current block acquisition to the caller:
+ * use parent_handle->inode, then cache_release(parent_handle->block).
+ * On failure, return -1, release acquired blocks, and leave the output untouched.
+ * WARNING: The caller is responsible for managing the lifecycle of the returned block and inode.
+ */
+static int fs_lookup_parent_len(const char *path, size_t path_len,
+                                inode_handle_t *parent_handle) {
+    if (!path || !parent_handle || path_len < 2 ||
+        path[0] != '/' || path[path_len - 1] == '/') {
+        return -1;
+    }
+    cache_block_t *sb_block = cache_get(0);
+    if (!sb_block) {
+        return -1;
+    }
+    superblock_t *sb = (superblock_t *)sb_block->data;
+    /* Keep scalar metadata locally before releasing the superblock. */
+    uint32_t inode_start = sb->inode_start;
+    uint32_t root_inode = sb->root_inode;
+    uint32_t inode_count = sb->inode_count;
+    cache_release(sb_block);
+    size_t path_idx = 1;
+    /* Divide to choose the inode-table block; take the remainder for its slot. */
+    if (root_inode >= inode_count) return -1;
+    cache_block_t *current_inode_block = cache_get(inode_start+root_inode / INODES_PER_BLOCK);
+    if (!current_inode_block) {
+        return -1;
+    }
+    inode_t *inodes = (inode_t *)(current_inode_block->data);
+    inode_t* current_inode = &inodes[root_inode % INODES_PER_BLOCK];
+    char name[MAX_FILENAME_LEN+1];
+    while (path_idx < path_len) {
+        if (current_inode->type != FILE_TYPE_DIRECTORY) {
+            cache_release(current_inode_block);
+            return -1;
+        }
         uint32_t name_idx = 0;
-        while (path[path_idx] != '/' && path[path_idx] != '\0' && name_idx < MAX_FILENAME_LEN) {
+        /* Leave room for the terminator, including when validating the leaf. */
+        while (path_idx < path_len && path[path_idx] != '/') {
+            if (name_idx >= MAX_FILENAME_LEN) {     
+                cache_release(current_inode_block);
+                return -1; // filename too long
+            }
             name[name_idx++] = path[path_idx++];
         }
-        if (path_idx == len || (path[path_idx] == '/' && path_idx + 1 == len)) {
-            return curr_dir; // reached the target file/directory
-        }
-        name[name_idx] = '\0';
-        // search for name in curr_dir
-        dir_entry_t* dir_entry = find_dir_entry(curr_dir, name);
-        parent_dir = curr_dir;
-        curr_dir = &((inode_t*)(sb->inodes_start))[dir_entry->inode_index];
-        if (path[path_idx] == '/') {
-            path_idx++;
-        }
-    }
-    return NULL; // should not reach here probably
-}
-void read_filename(const char* path, char* filename) {
-    uint32_t last_slash = 0;
-    uint8_t isdir = 0;
-    uint32_t stop_idx = strlen(path);
-    if (path[strlen(path)-1] == '/') {
-        isdir = 1;
-        stop_idx--; // ignore trailing slash
-    }
-    for (int i = 0; i < stop_idx; i++) {
-        if (path[i] == '/') {
-            last_slash = i;
-        }
-    }
-    filename[MAX_FILENAME_LEN] = '\0'; // ensure null termination
-    int cnt = 0;
-    for (int i = last_slash + 1; i < stop_idx && cnt < MAX_FILENAME_LEN+1; i++) {
-        filename[cnt++] = path[i];
-    }
-    filename[cnt] = '\0';
-}
-
-int expand_file_size(inode_t* inode, uint32_t new_size) {
-        if (new_size <= inode->size) {
-            return 0; // no need to expand
-        }
-        if (new_size < 1) {
-            terminal_writestring("ERROR: File size is 0\n");
+        name[name_idx] = '\0'; // null-terminate the filename
+        if (name_idx == 0) {
+            cache_release(current_inode_block);
             return -1;
         }
-        int remaining_blocks = ceiling(new_size, BLOCK_SIZE);
-        for (int i = 0; i < N_DIRECT_POINTERS; i++) {
-            if (inode->location.direct_pointers[i] == NULL) {
-                void* new_block = allocate_block();
-                if (new_block == NULL) {
-                    terminal_writestring("ERROR: Failed to allocate data block\n");
-                    return -1;
-                }
-                inode->location.direct_pointers[i] = new_block;
-            }
-            remaining_blocks--;
-            if (remaining_blocks == 0) {
-                inode->size = new_size; 
-                return 0;
-            }
+        /* At the leaf, current_inode is already the containing directory. */
+        if (path_idx == path_len) {
+            /* Keep this acquisition for the caller rather than releasing it. */
+            parent_handle->block = current_inode_block;
+            parent_handle->inode = current_inode;
+            return 0;
         }
-        if (remaining_blocks >0) { // doing one level of indirection
-            // handle indirect pointers
-            for (int i = 0; i < N_INDIRECT_POINTERS; i++) {
-                if (inode->location.indirect_pointer[i] == NULL) {
-                    inode->location.indirect_pointer[i] = allocate_block();
-                    if (inode->location.indirect_pointer[i] == NULL) {
-                        terminal_writestring("ERROR: Failed to allocate indirect block\n");
-                        return -1;
-                    }
-                }
-                void** indirect_block = (void**)inode->location.indirect_pointer[i];
-                for (int j = 0; j < DIRECT_BLOCKS_PER_INDIRECT_BLOCK; j++) {
-                    if (indirect_block[j] == NULL) {
-                        void* new_block = allocate_block();
-                        if (new_block == NULL) {
-                            terminal_writestring("ERROR: Failed to allocate data block\n");
-                            return -1;
-                        }
-                        indirect_block[j] = new_block;
-                    }
-                    remaining_blocks--;
-                    if (remaining_blocks == 0) {
-                        inode->size = new_size; 
-                        return 0;
-                    }
-                }                
-            }
-        }
-        if (remaining_blocks > 0) { // doing double indirection
-            for (int i = 0; i < N_DOUBLE_INDIRECT_POINTERS; i++) {
-                if (inode->location.double_indirect_pointer[i] == NULL) {
-                    inode->location.double_indirect_pointer[i] = allocate_block();
-                    if (inode->location.double_indirect_pointer[i] == NULL) {
-                        terminal_writestring("ERROR: Failed to allocate double indirect block\n");
-                        return -1;
-                    }
-                }
-                void*** double_indirect_block = (void***)inode->location.double_indirect_pointer[i];
-                for (int j = 0; j < DIRECT_BLOCKS_PER_INDIRECT_BLOCK; j++) {
-                    if (double_indirect_block[j] == NULL) {
-                        double_indirect_block[j] = allocate_block();
-                        if (double_indirect_block[j] == NULL) {
-                            terminal_writestring("ERROR: Failed to allocate indirect block\n");
-                            return -1;
-                        }
-                    }
-                    void** indirect_block = (void**)double_indirect_block[j];
-                    for (int k = 0; k < DIRECT_BLOCKS_PER_INDIRECT_BLOCK; k++) {
-                        if (indirect_block[k] == NULL) {
-                            void* new_block = allocate_block();
-                            if (new_block == NULL) {
-                                terminal_writestring("ERROR: Failed to allocate data block\n");
-                                return -1;
-                            }
-                            indirect_block[k] = new_block;
-                        }
-                        remaining_blocks--;
-                        if (remaining_blocks == 0) {
-                            inode->size = new_size; 
-                            return 0;
-                        }
-                    }
-                }
-            }
-        }
-        if (remaining_blocks > 0) {
-            terminal_writestring("ERROR: File size exceeds maximum limit\n");
-            return -1;
-        }
-            
-    return 0;
-}
-int create_or_mkdir(const char* path) {
-    superblock_t* sb = (superblock_t*)fs_ptr;
-    if (path == NULL || path[0] != '/') {
-        terminal_writestring("ERROR: Invalid path\n");
-        return -1;
-    }
-    uint8_t is_dir = 0;
-    if (path[strlen(path)-1] == '/') {
-        is_dir = 1;
-    }
-    inode_t* parent_dir = get_parent_dir_inode(path);
-    if (parent_dir == NULL) {
-        terminal_writestring("ERROR: Parent directory does not exist\n");
-        return -1;
-    }
-    // check if file/dir already exists
-    char name[MAX_FILENAME_LEN + 1];  
-    read_filename(path, name);
-    dir_entry_t* dir_entry = find_dir_entry(parent_dir, name);
-    if (dir_entry != NULL) {
-        terminal_writestring("ERROR: File/Directory already exists\n");
-        return -2;
-    }
-    // allocate new inode
-    inode_t* inodes = (inode_t*)sb->inodes_start;
-    uint32_t new_inode_idx = -1;
-    for (int i = 0; i < MAX_INODES; i++)
-    {
-        if (inodes[i].type == FILE_TYPE_UNUSED) {
-            new_inode_idx = i;
-            break;
-        }
-    }
-    if (new_inode_idx == -1) {
-        terminal_writestring("ERROR: No free inodes available\n");
-        return -1;
-    }
-    inode_t* new_inode = &inodes[new_inode_idx];
-    new_inode->idx = new_inode_idx;
-    new_inode->type = is_dir ? FILE_TYPE_DIRECTORY : FILE_TYPE_FILE;
-    new_inode->size = 0;
-    for (int j = 0; j < N_DIRECT_POINTERS; j++) {
-        new_inode->location.direct_pointers[j] = 0;
-    }
-    for (int j = 0; j < N_INDIRECT_POINTERS; j++)
-    {
-        new_inode->location.indirect_pointer[j] = 0;
-    }
-    for (int j = 0; j < N_DOUBLE_INDIRECT_POINTERS; j++)
-    {
-        new_inode->location.double_indirect_pointer[j] = 0;
-    }
-    sb->n_free_inodes--;
-    if (is_dir) { // need to setup directory block
-        new_inode->location.direct_pointers[0] = allocate_block();
-        if (new_inode->location.direct_pointers[0] == NULL) {
-            terminal_writestring("ERROR: Failed to allocate block for new directory\n");
-            return -1;
-        }
-        new_inode->size += sizeof(dir_entry_t);
-        dir_entry_t* new_dir = (dir_entry_t*)new_inode->location.direct_pointers[0];
-        new_dir[0].filename[0] = '.';
-        new_dir[0].inode_index = new_inode_idx;
-        new_dir[0].filename[1] = '\0'; // end of entries
-    }
-    //------------------------ find a blank entry in parent directory-------------------------//
-    for (int i  = 0; i < N_DIRECT_POINTERS; i++) {
-        if (parent_dir->location.direct_pointers[i] == NULL) {
-            parent_dir->location.direct_pointers[i] = allocate_block(); // allocate new block for directory entries
-            if (parent_dir->location.direct_pointers[i] == NULL) {
-                terminal_writestring("ERROR: Failed to allocate block for parent directory entries\n");
-                return -1;
-            }
-        }
-        dir_entry_t* entries = (dir_entry_t*)parent_dir->location.direct_pointers[i];
-        for (int j = 0; j < ENTRIES_PER_DIR_BLOCK; j++) {
-            if (entries[j].filename[0] == '\0') {
-                // found a free entry
-                entries[j].inode_index = new_inode_idx;
-                strncpy(entries[j].filename, name, MAX_FILENAME_LEN);
-                entries[j].filename[MAX_FILENAME_LEN] = '\0'; // ensure null termination
-                parent_dir->num_accessed++; // easier to keep track of files in opened directories
-                parent_dir->size += sizeof(dir_entry_t);
-                return 0;
-            }
-        }
-    }
-    // check indirect pointers
-    for (int i = 0; i < N_INDIRECT_POINTERS; i++)
-    {
-        if (parent_dir->location.indirect_pointer[i] == NULL) {
-            parent_dir->location.indirect_pointer[i] = allocate_block();
-            if (parent_dir->location.indirect_pointer[i] == NULL) {
-                terminal_writestring("ERROR: Failed to allocate indirect block for parent directory entries\n");
-                return -1;
-            }
-        }
-        void** direct_blocks = (void**)parent_dir->location.indirect_pointer[i];
-        for (int j = 0; j < DIRECT_BLOCKS_PER_INDIRECT_BLOCK; j++) {
-            if (direct_blocks[j] == NULL) {
-                direct_blocks[j] = allocate_block();
-                if (direct_blocks[j] == NULL) {
-                    terminal_writestring("ERROR: Failed to allocate block for parent directory entries\n");
-                    return -1;
-                }
-            }
-            dir_entry_t* entries = (dir_entry_t*)direct_blocks[j];
-            for (int k = 0; k < ENTRIES_PER_DIR_BLOCK; k++) {
-                if (entries[k].filename[0] == '\0') {
-                    // found a free entry
-                    entries[k].inode_index = new_inode_idx;
-                    strncpy(entries[k].filename, name, MAX_FILENAME_LEN);
-                    entries[k].filename[MAX_FILENAME_LEN] = '\0'; // ensure null termination
-                    parent_dir->num_accessed++; // easier to keep track of files in opened directories
-                    parent_dir->size += sizeof(dir_entry_t);
-                    return 0;
-                }
-            }
-        }
-    }
-    // check double indirect pointers
-    for (int i = 0; i < N_DOUBLE_INDIRECT_POINTERS; i++) {
-        if (parent_dir->location.double_indirect_pointer[i] == NULL) {
-            parent_dir->location.double_indirect_pointer[i] = allocate_block();
-            if (parent_dir->location.double_indirect_pointer[i] == NULL) {
-                terminal_writestring("ERROR: Failed to allocate double indirect block for parent directory entries\n");
-                return -1;
-            }
-        }
-        void*** indirect_blocks = (void***)parent_dir->location.double_indirect_pointer[i];
-        for (int j = 0; j < DIRECT_BLOCKS_PER_INDIRECT_BLOCK; j++) {
-            if (indirect_blocks[j] == NULL) {
-                indirect_blocks[j] = allocate_block();
-                if (indirect_blocks[j] == NULL) {
-                    terminal_writestring("ERROR: Failed to allocate indirect block for parent directory entries\n");
-                    return -1;
-                }
-            }
-            void** direct_blocks = (void**)indirect_blocks[j];
-            for (int k = 0; k < DIRECT_BLOCKS_PER_INDIRECT_BLOCK; k++) {
-                if (direct_blocks[k] == NULL) {
-                    direct_blocks[k] = allocate_block();
-                    if (direct_blocks[k] == NULL) {
-                        terminal_writestring("ERROR: Failed to allocate block for parent directory entries\n");
-                        return -1;
-                    }
-                }
-                dir_entry_t* entries = (dir_entry_t*)direct_blocks[k];
-                for (int l = 0; l < ENTRIES_PER_DIR_BLOCK; l++) {
-                    if (entries[l].filename[0] == '\0') {
-                        // found a free entry
-                        entries[l].inode_index = new_inode_idx;
-                        strncpy(entries[l].filename, name, MAX_FILENAME_LEN);
-                        entries[l].filename[MAX_FILENAME_LEN] = '\0'; // ensure null termination
-                        parent_dir->num_accessed++; // easier to keep track of files in opened directories
-                        parent_dir->size += sizeof(dir_entry_t);
-                        return 0;
-                    }
-                }
-            }
-        }
-    }
-    return -1; // parent directory is full
-}
-
-// -------------------------------- exposed functions --------------------------------//
-int fs_init(void* fs_start, uint32_t fs_size) {
-    // 
-    __asm__ volatile ("cli");
-    fs_ptr = fs_start;
-    if (fs_start == NULL || fs_size != FS_SIZE) {
-        __asm__ volatile ("sti");
-        return -1;
-    }
-
-    superblock_t* sb = (superblock_t*)fs_start;
-    sb->n_free_blocks = DATA_BLOCKS;
-    sb->n_free_inodes = MAX_INODES;
-    // Initialize inodes
-    inode_t* inodes = (inode_t*)((uint8_t*)fs_start + BLOCK_SIZE); // inodes start after superblock
-    for (uint32_t i = 0; i < MAX_INODES; i++)
-    {
-        inodes[i].type = FILE_TYPE_UNUSED; // default type
-        inodes[i].size = 0;
-        for (int j = 0; j < N_DIRECT_POINTERS; j++) {
-            inodes[i].location.direct_pointers[j] = 0;
-        }
-        for (int j = 0; j < N_INDIRECT_POINTERS; j++) {
-            inodes[i].location.indirect_pointer[j] = 0;
-        }
-        for (int j = 0; j < N_DOUBLE_INDIRECT_POINTERS; j++) {
-            inodes[i].location.double_indirect_pointer[j] = 0;
-        }
-    }
-    // Initialize block bitmap
-    block_bitmap_t* bb = (block_bitmap_t*)((uint8_t*)inodes + INODE_BLOCKS * BLOCK_SIZE);
-    memset(bb->bitmap, 0, sizeof(bb->bitmap));
-    // setup root directory
-    inodes[0].type = FILE_TYPE_DIRECTORY;
-    inodes[0].idx = 0;
-    inodes[0].size = 0;
-    inodes[0].location.direct_pointers[0] = allocate_block();
-    if (inodes[0].location.direct_pointers[0] == NULL) {
-        __asm__ volatile ("sti");
-        return -1; // failed to allocate block for root directory
-    }
-    inodes[0].size += sizeof(dir_entry_t);
-    sb->n_free_inodes--;
-    dir_entry_t* root_dir = (dir_entry_t*)inodes[0].location.direct_pointers[0];
-    root_dir[0].filename[0] = '.';
-    root_dir[0].inode_index = 0;
-    root_dir[0].filename[1] = '\0'; // end of entries
-    sb->root_inode_index = 0;
-    sb->inodes_start = (void*)inodes;
-    sb->block_bitmap_start = (void*)bb;
-    sb->data_blocks_start = (void*)(sb->block_bitmap_start + BLOCK_BITMAP_BLOCKS * BLOCK_SIZE);
-    // __asm__ volatile ("sti");
-    return 0;
-
-}
-
-
-int fs_create(const char* path) {
-    if (path == NULL) {
-        return -1;
-    }
-    if (path[strlen(path)-1] == '/') {
-        terminal_writestring("ERROR: Path ends with '/', use fs_mkdir for directories\n");
-        return -1;
-    }
-    
-    __asm__ volatile ("cli");
-    int ret = create_or_mkdir(path);
-    __asm__ volatile ("sti");
-    return ret;
-}
-int fs_mkdir(const char* path) {
-    if (path == NULL) {
-        return -1;
-    }
-    if (path[strlen(path)-1] != '/') {
-        terminal_writestring("ERROR: Path does not end with '/', use fs_create for files\n");
-        return -1;
-    }
-    
-    __asm__ volatile ("cli");
-    int ret = create_or_mkdir(path);
-    __asm__ volatile ("sti");
-    return ret;
-}
-int fs_open(const char* path) {
-    char name[MAX_FILENAME_LEN + 1];
-    uint8_t is_root = 0;
-    
-    if (path == NULL || path[0] != '/') {
-        terminal_writestring("ERROR: Invalid path\n");
-        return -1;
-    }
+        path_idx++; // skip the slash
         
-    __asm__ volatile ("cli");
-    int tid = scheduler.current->tid;
-    superblock_t* sb = (superblock_t*)fs_ptr;
-    inode_t* parent_dir = get_parent_dir_inode(path);
-    if (parent_dir == NULL) {
-        if (strcmp(path, "/") == 0) {
-            is_root = 1;
-        } else {
-            terminal_writestring("ERROR: Parent directory does not exist\n");
+        inode_t dir = *current_inode;
+        cache_release(current_inode_block);
+        int inode_index = fs_lookup_dir_entry_inode_index(&dir, name);
+        /* Reject missing entries and indices outside the inode table. */
+        if (inode_index < 0 || (uint32_t)inode_index >= inode_count) {
             return -1;
         }
+        current_inode_block = cache_get(inode_start + inode_index / INODES_PER_BLOCK);
+        if (!current_inode_block) {
+            return -1;
+        }
+        inodes = (inode_t *)(current_inode_block->data);
+        current_inode = &inodes[inode_index % INODES_PER_BLOCK];
     }
-    if (is_root) { // im just gonna hardcode this 
-        name[0] = '.';
-        name[1] = '\0';
-        int fd = -1;
-        for (int i = 0; i < MAX_FD_ENTRIES; i++)
-        {
-            if ((fd_table[tid].entries[i].status_flags & 0x1) == 0) { // not present
-                fd = i;
-                break;
+    cache_release(current_inode_block);
+    return -1;
+}
+
+int fs_lookup_parent(const char *path, inode_handle_t *parent_handle) {
+    return path ? fs_lookup_parent_len(path, strlen(path), parent_handle) : -1;
+}
+
+/* Allocate an inode representable in a directory entry. */
+int fs_alloc_inode(void) {
+    cache_block_t *block = cache_get(0);
+    if (!block) return -1;
+    int locked = fs_pin(block);
+    superblock_t *sb = (superblock_t *)block->data;
+    uint32_t count = sb->inode_count;
+    if (count > UINT16_MAX + 1u) count = UINT16_MAX + 1u;
+    int result = -1;
+    for (uint32_t i = 0; sb->free_inodes && i < count; i++) {
+        int used = bitmap_read(i, sb->inode_bitmap_start);
+        if (used < 0) break;
+        if (used) continue;
+        if (bitmap_set(i, sb->inode_bitmap_start, 1) == 0) {
+            sb->free_inodes--;
+            cache_mark_dirty(block);
+            result = i;
+        }
+        break;
+    }
+    fs_unpin(block, locked);
+    return result;
+}
+
+static int fs_dealloc_inode(uint32_t number) {
+    cache_block_t *block = cache_get(0);
+    if (!block) return -1;
+    int locked = fs_pin(block);
+    superblock_t *sb = (superblock_t *)block->data;
+    int result = bitmap_set(number, sb->inode_bitmap_start, 0);
+    if (result == 0) {
+        sb->free_inodes++;
+        cache_mark_dirty(block);
+    }
+    fs_unpin(block, locked);
+    return result;
+}
+
+/**
+ * Get a handle to an inode.
+ * @param inode_index The index of the inode to get.
+ * @param handle A pointer to the handle to fill in.
+ * @return 0 on success, -1 on failure.
+ * WARNING: The caller is responsible for managing the lifecycle of the returned block and inode.
+ */
+int fs_get_inode(int inode_index, inode_handle_t *handle) {
+    cache_block_t *sb_block = cache_get(0);
+    if (!sb_block) {
+        return -1;
+    }
+    superblock_t *sb = (superblock_t *)sb_block->data;
+    uint32_t inode_start = sb->inode_start;
+    uint32_t inode_count = sb->inode_count;
+    cache_release(sb_block);
+    if (inode_index < 0 || (uint32_t)inode_index >= inode_count) {
+        return -1; // invalid inode index
+    }
+    cache_block_t *inode_block = cache_get(inode_start + inode_index / INODES_PER_BLOCK);
+    if (!inode_block) {
+        return -1;
+    }
+    inode_t *inodes = (inode_t *)(inode_block->data);
+    if (!handle) {
+        cache_release(inode_block);
+        return -1; // memory allocation failure
+    }
+    handle->block = inode_block;
+    handle->inode = &inodes[inode_index % INODES_PER_BLOCK];
+    return 0;
+}
+/* Reserve and zero a data or pointer block before publishing its number. */
+static uint32_t fs_alloc_block(void) {
+    cache_block_t *sb_block = cache_get(0);
+    if (!sb_block) return 0;
+    int sb_locked = fs_pin(sb_block);
+    superblock_t *sb = (superblock_t *)sb_block->data;
+    uint32_t result = 0;
+    const uint32_t bits = BLOCKS_PER_BITMAP_BLOCK;
+
+    for (uint32_t base = sb->data_start / bits;
+         sb->free_blocks && base < sb->block_bitmap_blocks; base++) {
+        cache_block_t *block = cache_get(sb->block_bitmap_start + base);
+        if (!block) break;
+        uint32_t first = base == sb->data_start / bits ? sb->data_start % bits : 0;
+        for (uint32_t bit = first; bit < bits && base * bits + bit < sb->total_blocks; bit++) {
+            if (block->data[bit / 8] == 0xff) {
+                bit |= 7;
+                continue;
             }
+            uint8_t mask = 1u << (bit % 8);
+            if (block->data[bit / 8] & mask) continue;
+            uint32_t number = base * bits + bit;
+            int locked = fs_pin(block);
+            cache_block_t *fresh = cache_get(number);
+            if (fresh) {
+                memset(fresh->data, 0, BLOCK_SIZE);
+                cache_mark_dirty(fresh);
+                cache_release(fresh);
+                block->data[bit / 8] |= mask;
+                cache_mark_dirty(block);
+                sb->free_blocks--;
+                cache_mark_dirty(sb_block);
+                result = number;
+            }
+            fs_unpin(block, locked);
+            goto done;
         }
-        if (fd == -1) {
-            terminal_writestring("ERROR: No free file descriptor available\n");
+        cache_release(block);
+    }
+done:
+    fs_unpin(sb_block, sb_locked);
+    return result;
+}
+
+static int fs_dealloc_block(uint32_t number) {
+    cache_block_t *block = cache_get(0);
+    if (!block) return -1;
+    int locked = fs_pin(block);
+    superblock_t *sb = (superblock_t *)block->data;
+    int result = -1;
+    if (number > sb->data_start && number < sb->total_blocks &&
+        bitmap_read(number, sb->block_bitmap_start) == 1 &&
+        bitmap_set(number, sb->block_bitmap_start, 0) == 0) {
+        sb->free_blocks++;
+        cache_mark_dirty(block);
+        result = 0;
+    }
+    fs_unpin(block, locked);
+    return result;
+}
+
+/* Translate a logical block to a pointer slot and allocate a missing branch
+ * for growth. A failed allocation leaves the existing pointer tree intact. */
+static int fs_map_branch(uint32_t *number, unsigned depth, uint32_t index,
+                         int allocate, uint32_t *result) {
+    uint32_t current = *number;
+    if (!current && allocate) {
+        current = fs_alloc_block();
+        if (!current) return -1;
+    }
+    if (!depth || !current) {
+        if (allocate) *number = current;
+        *result = current;
+        return 0;
+    }
+
+    cache_block_t *block = cache_get(current);
+    if (!block) goto rollback;
+    uint32_t span = depth == 2 ? POINTERS_PER_BLOCK : 1;
+    uint32_t *child = &((uint32_t *)block->data)[index / span];
+    uint32_t previous = *child;
+    int locked = fs_pin(block);
+    int status = fs_map_branch(child, depth - 1, index % span, allocate, result);
+    if (*child != previous) cache_mark_dirty(block);
+    fs_unpin(block, locked);
+    if (status == 0) {
+        *number = current;
+        return 0;
+    }
+
+rollback:
+    if (current != *number) fs_dealloc_block(current);
+    return -1;
+}
+
+static int fs_map_block(inode_t *inode, uint32_t index, int allocate,
+                        uint32_t *result) {
+    uint32_t span = 1;
+    for (unsigned depth = 0; depth <= 2; depth++, span *= POINTERS_PER_BLOCK) {
+        unsigned roots = fs_root_count(depth);
+        if (index < roots * span) {
+            uint32_t *root = &fs_pointer_roots(&inode->location, depth)[index / span];
+            return fs_map_branch(root, depth, index % span, allocate, result);
+        }
+        index -= roots * span;
+    }
+    return -1;
+}
+
+//Filesystem lifecycle
+
+
+ /* Mount once, formatting the selected drive if its superblock magic is absent.
+ * @param drive_num The number of the drive to initialize. should be 1 by default.
+ * @return 0 on success, -1 on failure.
+ */
+    int fs_init(int drive_num) {
+        FS_GUARD;
+        if (initialized) {
+            return 0; // already initialized
+        }
+        if (drive_num > 3) {
+            return -1; // invalid drive number
+        }
+        if (drive_num < 1) {
+            return -1; // invalid drive number
+        }
+
+        cache_init(drive_num);
+        cache_block_t *superblock = cache_get(0); // load the superblock into the cache
+        if (!superblock) {
             return -1;
         }
-        fd_table[tid].entries[fd].status_flags = 0x7; // mark as present, read, write for now
-        fd_table[tid].entries[fd].inode = &((inode_t*)sb->inodes_start)[sb->root_inode_index];
-        fd_table[tid].entries[fd].file_offset = 0;
-        ((inode_t*)sb->inodes_start)[sb->root_inode_index].num_accessed++;
-        return fd;
+        superblock_t *sb = (superblock_t *)superblock->data;
+        if (sb->magic_number != MAGIC_NUMBER) { // if superblock is not valid, format the filesystem
+            cache_release(superblock);
+            int err = fs_format(drive_num);
+            if (err != DISK_OK) {
+                return err;
+            }
+            superblock = cache_get(0); // reload the superblock after formatting
+            if (!superblock) {
+                return -1;
+            }
+            sb = (superblock_t *)superblock->data;
+        }
+        cache_release(superblock); // this should keep the superblock in cache.
+        initialized = 1;    
+        return 0;
     }
-    // getting the inode of the file
-    read_filename(path, name);
-    dir_entry_t* dir_entry = find_dir_entry(parent_dir, name);
-    if (dir_entry == NULL) {
-        terminal_writestring("ERROR: File does not exist\n");
-        __asm__ volatile ("sti");
+
+/* Build an empty filesystem on the cache's currently selected drive.
+ * Layout: superblock | block bitmap | inode bitmap | inode table | data.
+ * The root directory consumes inode 0 and the first data block. This overwrites
+ * filesystem metadata; errors can leave a partially formatted filesystem.
+ * The caller must initialize the cache for drive_num before calling here. */
+int fs_format(int drive_num) {
+    FS_GUARD;
+
+    if (drive_num < 1 || drive_num > 3) {
+        return -1; // invalid drive number
+    }
+    disk_info_t info;
+    if (disk_get_info(drive_num, &info) != DISK_OK) {
         return -1;
     }
-    inode_t* file_inode = &((inode_t*)sb->inodes_start)[dir_entry->inode_index];
-    if (file_inode == NULL) {
-        terminal_writestring("ERROR: File does not exist\n");
-        __asm__ volatile ("sti");
+    uint64_t total_bytes = ((uint64_t)info.sector_count * info.sector_size); // sector size should be 512 bytes, so the next line shouldn't matter, but just to be safe
+    uint64_t total_blocks = total_bytes / BLOCK_SIZE;
+    uint32_t inode_count = total_blocks / BLOCKS_PER_INODE;
+    uint32_t block_bitmap_blocks = DIV_ROUND_UP(total_blocks, BLOCK_SIZE * 8);
+    uint32_t inode_bitmap_blocks = DIV_ROUND_UP(inode_count, BLOCK_SIZE * 8);
+    uint32_t inode_table_blocks = DIV_ROUND_UP(inode_count, INODES_PER_BLOCK);
+    if (total_blocks == 0 || inode_count == 0) {
         return -1;
     }
-    // find free fd table entry
-    int fd = -1;
-    for (int i = 0; i < MAX_FD_ENTRIES; i++)
-    {
-        if ((fd_table[tid].entries[i].status_flags & 0x1) == 0) { // not present
-            fd = i;
-            break;
+    if (total_blocks > UINT32_MAX) {
+        return -1;
+    }
+
+
+    /* Round each metadata region up to whole blocks; zero initialization also
+     * clears reserved superblock bytes before writing the on-disk structure. */
+    superblock_t sb = {0};
+    sb.magic_number = MAGIC_NUMBER;
+    sb.total_blocks = total_blocks;
+    sb.inode_start = block_bitmap_blocks + inode_bitmap_blocks + 1;
+    sb.inode_blocks = inode_table_blocks;
+    sb.inode_count = inode_count;
+    sb.free_inodes = inode_count-1;
+    sb.block_bitmap_start = 1;
+    sb.inode_bitmap_start = 1 + block_bitmap_blocks;
+    sb.block_bitmap_blocks = block_bitmap_blocks;
+    sb.inode_bitmap_blocks = inode_bitmap_blocks;
+    sb.data_start = sb.inode_start + sb.inode_blocks;
+    if (sb.data_start >= total_blocks) {
+        return -1;
+    }
+    sb.data_blocks = (uint32_t)total_blocks - sb.data_start;
+    sb.free_blocks = sb.data_blocks-1;
+    sb.root_inode = 0; // root inode is the first inode in the inode table
+    
+    
+    memset(fd_tables, 0, sizeof(fd_tables));
+    pending_unlink = -1;
+
+    /* Begin with every bitmap bit clear, then reserve metadata and root data. */
+    for (uint32_t i = 0; i < block_bitmap_blocks + inode_bitmap_blocks; i++) {
+        cache_block_t *block = cache_get(sb.block_bitmap_start + i);
+        if (block) {
+            memset(block->data, 0, BLOCK_SIZE);
+            cache_mark_dirty(block);
+            cache_release(block);
+        }
+        else {
+            // Failed to get the block from cache, this could indicate an error
+            return -1;
         }
     }
-    if (fd == -1) {
-        terminal_writestring("ERROR: No free file descriptor available\n");
-        __asm__ volatile ("sti");
+    /* The inclusive endpoint reserves data_start for the root directory. */
+    for (uint32_t i = 0; i <= sb.data_start; i++) {
+        if (bitmap_set(i, sb.block_bitmap_start, 1) != 0) {
+            return -1;
+        }
+    }
+    /* Mark bitmap padding as occupied so allocation cannot select nonexistent
+     * blocks beyond the device's actual capacity. */
+    uint32_t padding_blocks = block_bitmap_blocks * BLOCK_SIZE*8 - total_blocks;
+    for (uint32_t i = total_blocks; i < total_blocks + padding_blocks; i++) {
+        if (bitmap_set(i, sb.block_bitmap_start, 1) != 0) {
+            return -1;
+        }
+    }
+    // do the same for the inode bitmap, marking all non-existent inodes as used
+    uint32_t padding_inodes = inode_bitmap_blocks * BLOCK_SIZE*8 - inode_count;
+    for (uint32_t i = inode_count; i < inode_count + padding_inodes; i++) {
+        if (bitmap_set(i, sb.inode_bitmap_start, 1) != 0) {
+            return -1;
+        }
+    }
+    // now setup the root inode
+    if (bitmap_set(0, sb.inode_bitmap_start, 1) != 0) {
         return -1;
     }
-    fd_table[tid].entries[fd].status_flags = 0x7; // mark as present, read, write for now
-    fd_table[tid].entries[fd].inode = file_inode;
-    fd_table[tid].entries[fd].file_offset = 0;
-    file_inode->num_accessed++;
-    __asm__ volatile ("sti");
+    // now setup the root inode structure
+
+    // clear out inodes first
+    for (uint32_t i = 0; i < sb.inode_blocks; i++) {
+        cache_block_t *inode_block = cache_get(sb.inode_start + i);
+        if (inode_block) {
+            memset(inode_block->data, 0, BLOCK_SIZE);
+            cache_mark_dirty(inode_block);
+            cache_release(inode_block);
+        } else {
+            return -1;
+        }
+    }
+    cache_block_t *root_inode_block = cache_get(sb.inode_start);
+    if (!root_inode_block) {
+        return -1;
+    }
+    // setup the root inode structure
+    inode_t *root_inode = (inode_t *)root_inode_block->data;
+    root_inode->type = FILE_TYPE_DIRECTORY;
+    root_inode->location.direct_pointers[0] = sb.data_start;
+    root_inode->size = 2 * sizeof(dir_entry_t); // for "." and ".." entries
+    cache_mark_dirty(root_inode_block);
+    cache_release(root_inode_block);
+    /* Both root's self entry and parent entry refer back to root inode 0. */
+    cache_block_t *root_dir_block = cache_get(sb.data_start);
+    if (!root_dir_block) {
+        return -1;
+    }
+    dir_entry_t *root_dir = (dir_entry_t *)root_dir_block->data;
+    memset(root_dir, 0, BLOCK_SIZE);
+    // add "." entry
+    root_dir[0].filename[0] = '.';
+    root_dir[0].filename[1] = '\0';
+    root_dir[0].inode_index = 0; // root inode itself
+    // add ".." entry
+    root_dir[1].filename[0] = '.';
+    root_dir[1].filename[1] = '.';
+    root_dir[1].filename[2] = '\0';
+    root_dir[1].inode_index = 0; // root inode itself
+    cache_mark_dirty(root_dir_block);
+    cache_release(root_dir_block);
+    cache_flush_all();
+    /* Flush the layout before publishing the superblock and its magic number.
+     * This is ordered initialization, not an atomic format transaction. */
+    cache_block_t *superblock = cache_get(0);
+    if (!superblock) {
+        return -1;
+    }
+    memset(superblock->data, 0, BLOCK_SIZE);
+    memcpy(superblock->data, &sb, sizeof(superblock_t));
+    cache_mark_dirty(superblock);
+    cache_release(superblock);
+    cache_flush_all(); // want to flush superblock last
+    return 0;
+}
+
+/* Parse a leaf and resolve its parent. A single trailing slash is accepted
+ * for directories and excluded from the component passed to the resolver. */
+static int fs_parent_and_name(const char *path, int allow_slash,
+                              inode_handle_t *parent, char *name) {
+    if (!path || path[0] != '/') return -1;
+    size_t end = strlen(path);
+    if (end > 1 && allow_slash && path[end - 1] == '/') end--;
+    size_t start = end;
+    while (start > 0 && path[start - 1] != '/') start--;
+    size_t length = end - start;
+    if (length == 0 || length > MAX_FILENAME_LEN) return -1;
+    memcpy(name, (char *)path + start, length);
+    name[length] = '\0';
+    return fs_lookup_parent_len(path, end, parent);
+}
+
+static int fs_special_name(const char *name) {
+    return strcmp(name, ".") == 0 || strcmp(name, "..") == 0;
+}
+
+static int fs_create_node(const char *path, file_type_t type) {
+    inode_handle_t parent;
+    char name[MAX_FILENAME_LEN + 1];
+    if (fs_parent_and_name(path, type == FILE_TYPE_DIRECTORY, &parent, name) < 0)
+        return -1;
+
+    int parent_locked = fs_pin(parent.block);
+    int result = -1;
+    dir_match_t match;
+    if (fs_special_name(name) || fs_find_in_dir(parent.inode, name, &match) != 1)
+        goto done;
+
+    uint16_t parent_index = 0;
+    if (type == FILE_TYPE_DIRECTORY) {
+        if (fs_find_in_dir(parent.inode, ".", &match) != 0) goto done;
+        parent_index = match.inode;
+    }
+    int index = fs_alloc_inode();
+    if (index < 0) goto done;
+
+    uint32_t directory = 0;
+    inode_handle_t child;
+    if (fs_get_inode(index, &child) < 0) goto free_inode;
+    int child_locked = fs_pin(child.block);
+    inode_t inode = { .type = type };
+    if (type == FILE_TYPE_DIRECTORY) {
+        directory = fs_alloc_block();
+        if (!directory) goto free_child;
+        cache_block_t *block = cache_get(directory);
+        if (!block) goto free_child;
+        dir_entry_t *entries = (dir_entry_t *)block->data;
+        entries[0] = (dir_entry_t){ ".", index };
+        entries[1] = (dir_entry_t){ "..", parent_index };
+        cache_mark_dirty(block);
+        cache_release(block);
+        inode.location.direct_pointers[0] = directory;
+        inode.size = 2 * sizeof(dir_entry_t);
+    }
+
+    uint32_t slot = parent.inode->size / sizeof(dir_entry_t);
+    uint32_t number;
+    if (fs_map_block(parent.inode, slot / ENTRIES_PER_DIR_BLOCK, 1, &number) < 0)
+        goto free_child;
+    /* Publish any new mapping while the inode is held, even if data I/O fails. */
+    cache_mark_dirty(parent.block);
+    cache_block_t *block = cache_get(number);
+    if (!block) goto free_child;
+
+    dir_entry_t entry = { .inode_index = index };
+    memcpy(entry.filename, name, strlen(name) + 1);
+    ((dir_entry_t *)block->data)[slot % ENTRIES_PER_DIR_BLOCK] = entry;
+    cache_mark_dirty(block);
+    cache_release(block);
+    *child.inode = inode;
+    cache_mark_dirty(child.block);
+    parent.inode->size += sizeof(dir_entry_t);
+    fs_unpin(child.block, child_locked);
+    result = 0;
+    goto done;
+
+free_child:
+    if (directory) fs_dealloc_block(directory);
+    fs_unpin(child.block, child_locked);
+free_inode:
+    fs_dealloc_inode(index);
+done:
+    fs_unpin(parent.block, parent_locked);
+    return result;
+}
+
+int fs_create(const char *path) {
+    FS_GUARD;
+    return fs_create_node(path, FILE_TYPE_FILE);
+}
+
+int fs_mkdir(const char *path) {
+    FS_GUARD;
+    return fs_create_node(path, FILE_TYPE_DIRECTORY);
+}
+
+static fd_table_entry_t *fs_fd_entry(int fd) {
+    if (fd < 0 || fd >= MAX_FD_ENTRIES) return NULL;
+    fd_table_entry_t *entry = &fd_tables[fs_current_table()].entries[fd];
+    return entry->status_flags & FD_OPEN ? entry : NULL;
+}
+
+int fs_open(const char *path) {
+    FS_GUARD;
+    if (!path || path[0] != '/') return -1;
+
+    fd_table_t *table = &fd_tables[fs_current_table()];
+    int fd = 0;
+    while (fd < MAX_FD_ENTRIES && (table->entries[fd].status_flags & FD_OPEN)) fd++;
+    if (fd == MAX_FD_ENTRIES) return -1;
+
+    uint32_t index;
+    if (path[1] == '\0') {
+        cache_block_t *block = cache_get(0);
+        if (!block) return -1;
+        index = ((superblock_t *)block->data)->root_inode;
+        cache_release(block);
+    } else {
+        inode_handle_t parent;
+        char name[MAX_FILENAME_LEN + 1];
+        if (fs_parent_and_name(path, 1, &parent, name) < 0) return -1;
+        inode_t dir = *parent.inode;
+        cache_release(parent.block);
+        dir_match_t match;
+        if (fs_find_in_dir(&dir, name, &match) != 0) return -1;
+        index = match.inode;
+    }
+    inode_handle_t handle;
+    if (fs_get_inode(index, &handle) < 0) return -1;
+    file_type_t type = handle.inode->type;
+    cache_release(handle.block);
+    if (type != FILE_TYPE_FILE && type != FILE_TYPE_DIRECTORY) return -1;
+    if (type == FILE_TYPE_FILE && path[strlen(path) - 1] == '/') return -1;
+
+    table->entries[fd] = (fd_table_entry_t){ .status_flags = FD_OPEN, .inode_num = index };
     return fd;
 }
 
 int fs_close(int fd) {
-    if (fd < 0 || fd >= MAX_FD_ENTRIES) {
-        terminal_writestring("ERROR: Invalid file descriptor\n");
-        return -1;
-    }
-    
-    __asm__ volatile ("cli");
-    int tid = scheduler.current->tid;
-    fd_table_entry_t* fd_entry = &fd_table[tid].entries[fd];
-    if ((fd_entry->status_flags & 0x1) == 0) {
-        terminal_writestring("ERROR: File descriptor not open\n");
-        __asm__ volatile ("sti");
-        return -1;
-    }
-    inode_t* inode = fd_entry->inode;
-    inode->num_accessed--;
-    fd_entry->status_flags = 0; // mark as not present
-    fd_entry->inode = NULL;
-    fd_entry->file_offset = 0;
-    __asm__ volatile ("sti");
+    FS_GUARD;
+    fd_table_entry_t *entry = fs_fd_entry(fd);
+    if (!entry) return -1;
+    *entry = (fd_table_entry_t){0};
     return 0;
-}
-
-int fs_read_helper(int fd, char* buf, uint32_t n_bytes, int should_lock) {
-    if (fd < 0 || fd >= MAX_FD_ENTRIES) {
-        terminal_writestring("ERROR: Invalid file descriptor\n");
-        return -1;
-    }
-    if (buf == NULL) {
-        terminal_writestring("ERROR: Invalid buffer\n");
-        return -1;
-    }
-    if (n_bytes == 0) {
-        return 0; // nothing to read
-    }
-    if (should_lock) {
-        __asm__ volatile ("cli");
-    }
-    int tid = scheduler.current->tid;
-    fd_table_entry_t* fd_entry = &fd_table[tid].entries[fd];
-    if ((fd_entry->status_flags & 0x1) == 0) {
-        terminal_writestring("ERROR: File descriptor not open\n");
-        if (should_lock) {
-            __asm__ volatile ("sti");
-        }
-        return -1;
-    }
-    if ((fd_entry->status_flags & 0x2) == 0) {
-        terminal_writestring("ERROR: File descriptor not opened for reading\n");
-        if (should_lock) {
-            __asm__ volatile ("sti");
-        }
-        return -1;
-    }
-    inode_t* inode = fd_entry->inode;
-    if (inode->type == FILE_TYPE_UNUSED) {
-        terminal_writestring("ERROR: Not a File or DIR type\n");
-        if (should_lock) {
-            __asm__ volatile ("sti");
-        }
-        return -1;
-    }
-    if (fd_entry->file_offset + n_bytes > inode->size) {
-        n_bytes = inode->size - fd_entry->file_offset; // adjust n_bytes to read only up to file size
-    }
-    uint32_t bytes_read = 0;
-    uint32_t current_offset = fd_entry->file_offset;
-    while (bytes_read < n_bytes) {
-        uint32_t block_idx = current_offset / BLOCK_SIZE;
-        uint32_t block_offset = current_offset % BLOCK_SIZE;
-        char* block_addr = NULL;
-        if (block_idx < N_DIRECT_POINTERS) {
-            block_addr = (char*)inode->location.direct_pointers[block_idx];
-        } else if (block_idx < N_DIRECT_POINTERS + DIRECT_BLOCKS_PER_INDIRECT_BLOCK) {
-            uint32_t indirect_idx = (block_idx - N_DIRECT_POINTERS)/DIRECT_BLOCKS_PER_INDIRECT_BLOCK;
-            void** indirect_block = (void**)inode->location.indirect_pointer[indirect_idx];
-            uint32_t direct_block_idx = (block_idx - N_DIRECT_POINTERS) % DIRECT_BLOCKS_PER_INDIRECT_BLOCK;
-            block_addr = (char*)indirect_block[direct_block_idx];
-        } else {
-            uint32_t from_beginning_of_double_indirect = block_idx - N_DIRECT_POINTERS - DIRECT_BLOCKS_PER_INDIRECT_BLOCK; // shifts index to make it easier
-            uint32_t double_indirect_idx = from_beginning_of_double_indirect / (DIRECT_BLOCKS_PER_INDIRECT_BLOCK * DIRECT_BLOCKS_PER_INDIRECT_BLOCK);
-            void*** double_indirect_block = (void***)inode->location.double_indirect_pointer[double_indirect_idx];
-            uint32_t indirect_block_idx = (from_beginning_of_double_indirect % (DIRECT_BLOCKS_PER_INDIRECT_BLOCK*DIRECT_BLOCKS_PER_INDIRECT_BLOCK))/ DIRECT_BLOCKS_PER_INDIRECT_BLOCK;
-            void** indirect_block = (void**)double_indirect_block[indirect_block_idx];
-            uint32_t direct_block_idx = from_beginning_of_double_indirect % DIRECT_BLOCKS_PER_INDIRECT_BLOCK;
-            block_addr = (char*)indirect_block[direct_block_idx];
-        }
-        if (block_addr == NULL) {
-            terminal_writestring("ERROR: Data block not allocated\n");
-            if (should_lock) {
-                __asm__ volatile ("sti");
-            }
-            return -1;
-        }
-        buf[bytes_read] = *(block_addr + block_offset);
-        bytes_read++;
-        current_offset++;
-        fd_entry->file_offset = current_offset;
-    }
-    if (should_lock) {
-        __asm__ volatile ("sti");
-    }
-    return bytes_read;
-}
-int fs_read( int fd, char* buf, uint32_t n_bytes) {
-    return fs_read_helper( fd, buf, n_bytes, 1);
-}
-int fs_write(int fd, char* buf, uint32_t n_bytes) {
-    if (fd < 0 || fd >= MAX_FD_ENTRIES) {
-        terminal_writestring("ERROR: Invalid file descriptor\n");
-        return -1;
-    }
-    if (buf == NULL) {
-        terminal_writestring("ERROR: Invalid buffer\n");
-        return -1;
-    }
-    if (n_bytes == 0) {
-        terminal_writestring("whyyyyyyy\n");
-        return 0; // nothing to write
-    }
-    
-    __asm__ volatile ("cli");
-    int tid = scheduler.current->tid;
-    fd_table_entry_t* fd_entry = &fd_table[tid].entries[fd];
-    if ((fd_entry->status_flags & 0x1) == 0) {
-        terminal_writestring("ERROR: File descriptor not open\n");
-        __asm__ volatile ("sti");
-        return -1;
-    }
-    if ((fd_entry->status_flags & 0x4) == 0) {
-        terminal_writestring("ERROR: File descriptor not opened for writing\n");
-        __asm__ volatile ("sti");
-        return -1;
-    }
-    inode_t* inode = fd_entry->inode;
-    if (inode->type != FILE_TYPE_FILE) {
-        terminal_writestring("ERROR: Not a File type\n");
-        __asm__ volatile ("sti");
-        return -1;
-    }
-    uint32_t offset_after_write = fd_entry->file_offset + n_bytes;
-    if (offset_after_write > inode->size) { // need to allocate more blocks
-        if (expand_file_size(inode, offset_after_write) != 0) {
-            __asm__ volatile ("sti");
-            return -1; // failed to expand file size
-        }
-    }
-    uint32_t bytes_written = 0;
-    uint32_t current_offset = fd_entry->file_offset;
-    while (bytes_written < n_bytes) {
-        uint32_t block_idx = current_offset / BLOCK_SIZE;
-        uint32_t block_offset = current_offset % BLOCK_SIZE;
-        char* block_addr = NULL;
-        if (block_idx < N_DIRECT_POINTERS) {
-            block_addr = (char*)inode->location.direct_pointers[block_idx];
-        } else if (block_idx < N_DIRECT_POINTERS + DIRECT_BLOCKS_PER_INDIRECT_BLOCK) {
-            uint32_t indirect_idx = (block_idx - N_DIRECT_POINTERS)/DIRECT_BLOCKS_PER_INDIRECT_BLOCK;
-            void** indirect_block = (void**)inode->location.indirect_pointer[indirect_idx];
-            uint32_t direct_block_idx = (block_idx - N_DIRECT_POINTERS) % DIRECT_BLOCKS_PER_INDIRECT_BLOCK;
-            block_addr = (char*)indirect_block[direct_block_idx];
-        } else {
-            uint32_t from_beginning_of_double_indirect = block_idx - N_DIRECT_POINTERS - DIRECT_BLOCKS_PER_INDIRECT_BLOCK; // shifts index to make it easier
-            uint32_t double_indirect_idx = from_beginning_of_double_indirect / (DIRECT_BLOCKS_PER_INDIRECT_BLOCK * DIRECT_BLOCKS_PER_INDIRECT_BLOCK);
-            void*** double_indirect_block = (void***)inode->location.double_indirect_pointer[double_indirect_idx];
-            uint32_t indirect_block_idx = (from_beginning_of_double_indirect % (DIRECT_BLOCKS_PER_INDIRECT_BLOCK*DIRECT_BLOCKS_PER_INDIRECT_BLOCK))/ DIRECT_BLOCKS_PER_INDIRECT_BLOCK;
-            void** indirect_block = (void**)double_indirect_block[indirect_block_idx];
-            uint32_t direct_block_idx = from_beginning_of_double_indirect % DIRECT_BLOCKS_PER_INDIRECT_BLOCK;
-            block_addr = (char*)indirect_block[direct_block_idx];
-        }
-        if (block_addr == NULL) {
-            terminal_writestring("ERROR: Data block not allocated\n");
-            __asm__ volatile ("sti");
-            return -1;
-        }
-        *(block_addr + block_offset) = buf[bytes_written];
-        bytes_written++;
-        current_offset++;
-        fd_entry->file_offset = current_offset;
-    }
-    __asm__ volatile ("sti");
-    return bytes_written;
 }
 
 int fs_lseek(int fd, uint32_t offset) {
-    if (fd < 0 || fd >= MAX_FD_ENTRIES) {
-        terminal_writestring("ERROR: Invalid file descriptor\n");
-        return -1;
-    }
-    if (offset < 0) {
-        terminal_writestring("ERROR: Invalid offset\n");
-        return -1;
-    }
-    
-    __asm__ volatile ("cli");
-    int tid = scheduler.current->tid;
-    fd_table_entry_t* fd_entry = &fd_table[tid].entries[fd];
-    if ((fd_entry->status_flags & 0x1) == 0) {
-        terminal_writestring("ERROR: File descriptor not open\n");
-        __asm__ volatile ("sti");
-        return -1;
-    }
-    inode_t* inode = fd_entry->inode;
-    if (offset > inode->size) {
-        fd_entry->file_offset = inode->size; // set to end of file
-    } else {
-        fd_entry->file_offset = offset;
-    }
-    __asm__ volatile ("sti");
+    FS_GUARD;
+    fd_table_entry_t *entry = fs_fd_entry(fd);
+    inode_handle_t handle;
+    if (!entry || fs_get_inode(entry->inode_num, &handle) < 0) return -1;
+    entry->file_offset = offset < handle.inode->size ? offset : handle.inode->size;
+    cache_release(handle.block);
     return 0;
 }
-int fs_unlink(const char *path) {
-    if (path == NULL) {
-        terminal_writestring("ERROR: Invalid path\n");
-        return -1;
-    }
-    if (strcmp(path, "/") == 0) {
-        terminal_writestring("ERROR: Cannot delete root directory\n");
-        return -1;
-    }
-    int is_dir = 0;
-    if (path[strlen(path)-1] == '/') {
-        is_dir = 1;
-    }
-    
-    __asm__ volatile ("cli");
-    inode_t* parent_dir = get_parent_dir_inode(path);
-    if (parent_dir == NULL) {
-        terminal_writestring("ERROR: Parent directory does not exist\n");
-        __asm__ volatile ("sti");
-        return -1;
-    }
-    char name[MAX_FILENAME_LEN + 1];
-    read_filename(path, name);
-    dir_entry_t* dir_entry = find_dir_entry(parent_dir, name);
-    if (dir_entry == NULL) {
-        terminal_writestring("ERROR: File/Directory does not exist\n");
-        __asm__ volatile ("sti");
-        return -1;
-    }
-    inode_t* inode = &((inode_t*)((superblock_t*)fs_ptr)->inodes_start)[dir_entry->inode_index];
-    if (inode == NULL) {
-        terminal_writestring("ERROR: File does not exist\n");
-        __asm__ volatile ("sti");
-        return -1;
-    }
-    if (inode->num_accessed > 0) {
-        terminal_writestring("ERROR: File is currently open or Directory is currently accessed\n");
-        __asm__ volatile ("sti");
-        return -1;
-    }
-    if (inode->type == FILE_TYPE_UNUSED) {
-        terminal_writestring("ERROR: Not a file or directory\n");
-        __asm__ volatile ("sti");
-        return -1;
-    }
-    // deallocate all data blocks
-    for (int i = 0; i < N_DIRECT_POINTERS; i++) {
-        if (inode->location.direct_pointers[i] != NULL) {
-            deallocate_block(inode->location.direct_pointers[i]);
-        }
-    }
-    // handle indirect pointers
-    for (int i = 0; i < N_INDIRECT_POINTERS; i++) {
-        if (inode->location.indirect_pointer[i] != NULL) {
-            void** indirect_block = (void**)inode->location.indirect_pointer[i];
-            for (int j = 0; j < DIRECT_BLOCKS_PER_INDIRECT_BLOCK; j++) {
-                if (indirect_block[j] != NULL) {
-                    deallocate_block(indirect_block[j]);
-                }
-            }
-            deallocate_block(inode->location.indirect_pointer[i]);
-        }
-    }
-    // handle double indirect pointers
-    for (int i = 0; i < N_DOUBLE_INDIRECT_POINTERS; i++) {
-        if (inode->location.double_indirect_pointer[i] != NULL) {
-            void*** double_indirect_block = (void***)inode->location.double_indirect_pointer[i];
-            for (int j = 0; j < DIRECT_BLOCKS_PER_INDIRECT_BLOCK; j++) {
-                if (double_indirect_block[j] != NULL) {
-                    void** indirect_block = (void**)double_indirect_block[j];
-                    for (int k = 0; k < DIRECT_BLOCKS_PER_INDIRECT_BLOCK; k++) {
-                        if (indirect_block[k] != NULL) {
-                            deallocate_block(indirect_block[k]);
-                        }
-                    }
-                    deallocate_block(double_indirect_block[j]);
-                }
-            }
-            deallocate_block(inode->location.double_indirect_pointer[i]);
-        }
-    }
-    memset(inode, 0, sizeof(inode_t));
-    inode->type = FILE_TYPE_UNUSED;
 
-    
-    // remove entry from parent directory by swaping with last entry
-    dir_entry_t* last_entry = NULL;
-    int found  = 0;
-    for (int i = 0; i < N_DIRECT_POINTERS; i++) {
-        if (parent_dir->location.direct_pointers[i] == NULL) {
-            found = 1;
+static int fs_read_data(fd_table_entry_t *entry, inode_t *inode, char *buf,
+                        uint32_t count) {
+    uint32_t offset = entry->file_offset;
+    if (offset >= inode->size || count == 0) return 0;
+    if (count > inode->size - offset) count = inode->size - offset;
+
+    uint32_t copied = 0;
+    while (copied < count) {
+        uint32_t in_block = offset % BLOCK_SIZE;
+        uint32_t chunk = BLOCK_SIZE - in_block;
+        if (chunk > count - copied) chunk = count - copied;
+        uint32_t number;
+        if (fs_map_block(inode, offset / BLOCK_SIZE, 0, &number) < 0 || !number)
             break;
-        }
-        dir_entry_t* entries = (dir_entry_t*)parent_dir->location.direct_pointers[i];
-        for (int j = 0; j < ENTRIES_PER_DIR_BLOCK; j++) {
-            if (entries[j].filename[0] == '\0') {
-                found = 1;
-                break;
-            }
-            last_entry = &entries[j];
-        }
-        if (found) {
-            break;
-        }
+        cache_block_t *block = cache_get(number);
+        if (!block) break;
+        memcpy(buf + copied, block->data + in_block, chunk);
+        cache_release(block);
+        copied += chunk;
+        offset += chunk;
     }
-    if (!found) {
-        // check indirect pointers
-        for (int i = 0; i < N_INDIRECT_POINTERS; i++)
-        {
-            if (parent_dir->location.indirect_pointer[i] == NULL) {
-                found = 1;
-                break; // no indirect blocks
-            }
-            void** indirect_block = (void**)parent_dir->location.indirect_pointer[i];
-            for (int j = 0; j < DIRECT_BLOCKS_PER_INDIRECT_BLOCK; j++) {
-                if (indirect_block[j] == NULL) {
-                    found = 1;
-                    break; // no data blocks
-                }
-                dir_entry_t* entries = (dir_entry_t*)indirect_block[j];
-                uint32_t entry_idx = 0;
-                while (entries[entry_idx].filename[0] != '\0' || entry_idx < ENTRIES_PER_DIR_BLOCK) {
-                    last_entry = &entries[entry_idx];
-                    entry_idx++;
-                }
-                if (entries[entry_idx].filename[0] == '\0') {
-                    found = 1;
-                    break;
-                }
-            }
-            if (found) {
-                break;
-            }
-        }
+    entry->file_offset = offset;
+    return copied ? (int)copied : -1;
+}
+
+int fs_read(int fd, char *buf, uint32_t n_bytes) {
+    FS_GUARD;
+    fd_table_entry_t *entry = fs_fd_entry(fd);
+    inode_handle_t handle;
+    if (!entry || !buf || fs_get_inode(entry->inode_num, &handle) < 0) return -1;
+    inode_t inode = *handle.inode;
+    cache_release(handle.block);
+    return fs_read_data(entry, &inode, buf, n_bytes);
+}
+
+int fs_write(int fd, const char *buf, uint32_t n_bytes) {
+    FS_GUARD;
+    fd_table_entry_t *entry = fs_fd_entry(fd);
+    inode_handle_t handle;
+    if (!entry || !buf || fs_get_inode(entry->inode_num, &handle) < 0) return -1;
+    inode_t *inode = handle.inode;
+    uint32_t offset = entry->file_offset;
+    if (inode->type != FILE_TYPE_FILE || offset > MAX_FILE_SIZE ||
+        n_bytes > MAX_FILE_SIZE - offset) {
+        cache_release(handle.block);
+        return -1;
     }
-    if (!found) {
-        // check double indirect pointers
-        for (int i = 0; i < N_DOUBLE_INDIRECT_POINTERS; i++) {
-            if (parent_dir->location.double_indirect_pointer[i] == NULL) {
-                found = 1;
-                break; // no double indirect blocks
-            }
-            void*** double_indirect_block = (void***)parent_dir->location.double_indirect_pointer[i];
-            for (int j = 0; j < DIRECT_BLOCKS_PER_INDIRECT_BLOCK; j++) {
-                if (double_indirect_block[j] == NULL) {
-                    found = 1;
-                    break; // no indirect blocks
-                }
-                void** indirect_block = (void**)double_indirect_block[j];
-                for (int k = 0; k < DIRECT_BLOCKS_PER_INDIRECT_BLOCK; k++) {
-                    if (indirect_block[k] == NULL) {
-                        found = 1;
-                        break; // no data blocks
-                    }
-                    dir_entry_t* entries = (dir_entry_t*)indirect_block[k];
-                    uint32_t entry_idx = 0;
-                    while (entries[entry_idx].filename[0] != '\0' || entry_idx < ENTRIES_PER_DIR_BLOCK) {
-                        last_entry = &entries[entry_idx];
-                        entry_idx++;
-                    }
-                    if (entries[entry_idx].filename[0] == '\0') {
-                        found = 1;
-                        break;
-                    }
-                }
-                if (found) {
-                    break;
-                }
-            }
-            if (found) {
-                break;
-            }
-        }
+
+    int locked = fs_pin(handle.block);
+    uint32_t written = 0;
+    while (written < n_bytes) {
+        uint32_t in_block = offset % BLOCK_SIZE;
+        uint32_t chunk = BLOCK_SIZE - in_block;
+        if (chunk > n_bytes - written) chunk = n_bytes - written;
+        uint32_t number;
+        if (fs_map_block(inode, offset / BLOCK_SIZE, 1, &number) < 0) break;
+        cache_mark_dirty(handle.block);
+        cache_block_t *block = cache_get(number);
+        if (!block) break;
+        memcpy(block->data + in_block, (char *)buf + written, chunk);
+        cache_mark_dirty(block);
+        cache_release(block);
+        written += chunk;
+        offset += chunk;
+        if (offset > inode->size) inode->size = offset;
     }
-    strncpy(dir_entry->filename, last_entry->filename, MAX_FILENAME_LEN);
-    dir_entry->inode_index = last_entry->inode_index;
-    memset(last_entry, 0, sizeof(dir_entry_t));
-    parent_dir->num_accessed--;
-    parent_dir->size -= sizeof(dir_entry_t);
-    __asm__ volatile ("sti");
-    return 0;
+    entry->file_offset = offset;
+    fs_unpin(handle.block, locked);
+    return written || !n_bytes ? (int)written : -1;
 }
 
 int fs_readdir(int fd, char *buf) {
-    
-    if (fd < 0 || fd >= MAX_FD_ENTRIES) {
-        terminal_writestring("ERROR: Invalid file descriptor\n");
+    FS_GUARD;
+    fd_table_entry_t *entry = fs_fd_entry(fd);
+    inode_handle_t handle;
+    if (!entry || !buf || entry->file_offset % sizeof(dir_entry_t) ||
+        fs_get_inode(entry->inode_num, &handle) < 0) return -1;
+    inode_t inode = *handle.inode;
+    cache_release(handle.block);
+    if (inode.type != FILE_TYPE_DIRECTORY ||
+        fs_read_data(entry, &inode, buf, sizeof(dir_entry_t)) != sizeof(dir_entry_t))
         return -1;
-    }
-    if (buf == NULL) {
-        terminal_writestring("ERROR: Invalid buffer\n");
-        return -1;
-    }
-    
-    __asm__ volatile ("cli");
-    int tid = scheduler.current->tid;
-    fd_table_entry_t* fd_entry = &fd_table[tid].entries[fd];
-    if ((fd_entry->status_flags & 0x1) == 0) {
-        terminal_writestring("ERROR: File descriptor not open\n");
-        __asm__ volatile ("sti");
-        return -1;
-    }
-    if (fd_entry->file_offset%sizeof(dir_entry_t) != 0) {
-        terminal_writestring("ERROR: Directory offset is not aligned with directory entry");
-        __asm__ volatile ("sti");
-        return -1;
-    }
-    inode_t* inode = fd_entry->inode;
-    if (inode->type != FILE_TYPE_DIRECTORY) {
-        terminal_writestring("ERROR: Not a directory\n");
-        __asm__ volatile ("sti");
-        return -1;
-    }int read_ret = fs_read_helper(fd, buf, sizeof(dir_entry_t), 0);
-    if (read_ret != sizeof(dir_entry_t)) {
-        if (read_ret == -1) {
-            terminal_writestring("ERROR: fs_read errored\n");
-            __asm__ volatile ("sti");
-            return -1;
+    return entry->file_offset < inode.size;
+}
+
+/* Clear each reference only once its block is returned to the bitmap.
+ * Updating the tree in place lets a later call resume after an I/O error. */
+static int fs_free_branch(uint32_t *number, unsigned depth) {
+    if (!*number) return 0;
+    if (depth) {
+        cache_block_t *block = cache_get(*number);
+        if (!block) return -1;
+        int locked = fs_pin(block);
+        uint32_t *children = (uint32_t *)block->data;
+        for (unsigned i = 0; i < POINTERS_PER_BLOCK; i++) {
+            if (!children[i]) continue;
+            if (fs_free_branch(&children[i], depth - 1) < 0) {
+                fs_unpin(block, locked);
+                return -1;
+            }
+            cache_mark_dirty(block);
         }
-        terminal_writestring("ERROR: Could not read full directory entry\n");
-        __asm__ volatile ("sti");
-        return -1;
+        fs_unpin(block, locked);
     }
-    if(fd_entry->file_offset >= inode->size) {
-        __asm__ volatile ("sti");
-        return 0;
+    if (fs_dealloc_block(*number) < 0) return -1;
+    *number = 0;
+    return 0;
+}
+
+static int fs_reclaim_unlinked(void) {
+    if (pending_unlink < 0) return 0;
+    inode_handle_t handle;
+    if (fs_get_inode(pending_unlink, &handle) < 0) return -1;
+    int locked = fs_pin(handle.block);
+    int result = -1;
+    for (unsigned depth = 0; depth <= 2; depth++) {
+        uint32_t *roots = fs_pointer_roots(&handle.inode->location, depth);
+        for (unsigned i = 0; i < fs_root_count(depth); i++) {
+            if (!roots[i]) continue;
+            if (fs_free_branch(&roots[i], depth) < 0) goto done;
+            cache_mark_dirty(handle.block);
+        }
     }
-    else {
-        __asm__ volatile ("sti");
-        return 1;
+    if (fs_dealloc_inode(pending_unlink) < 0) goto done;
+    memset(handle.inode, 0, sizeof(inode_t));
+    cache_mark_dirty(handle.block);
+    pending_unlink = -1;
+    result = 0;
+done:
+    fs_unpin(handle.block, locked);
+    return result;
+}
+
+static int fs_inode_is_open(uint32_t index) {
+    for (unsigned table = 0; table < FS_FD_TABLES; table++) {
+#if !__STDC_HOSTED__
+        if (table && (table > tcb_count || tcb_array[table - 1].state == ZOMBIE ||
+                      tcb_array[table - 1].state == UNUSED)) continue;
+#endif
+        for (int fd = 0; fd < MAX_FD_ENTRIES; fd++) {
+            fd_table_entry_t *entry = &fd_tables[table].entries[fd];
+            if ((entry->status_flags & FD_OPEN) && entry->inode_num == index) return 1;
+        }
     }
+    return 0;
+}
+
+int fs_unlink(const char *path) {
+    FS_GUARD;
+    if (fs_reclaim_unlinked() < 0) return -1;
+    inode_handle_t parent;
+    char name[MAX_FILENAME_LEN + 1];
+    if (fs_parent_and_name(path, 1, &parent, name) < 0) return -1;
+
+    int parent_locked = fs_pin(parent.block);
+    int result = -1;
+    dir_match_t match;
+    if (fs_special_name(name) || fs_find_in_dir(parent.inode, name, &match) != 0 ||
+        fs_inode_is_open(match.inode) || parent.inode->size < 3 * sizeof(dir_entry_t))
+        goto done;
+
+    inode_handle_t child;
+    if (fs_get_inode(match.inode, &child) < 0) goto done;
+    int child_locked = fs_pin(child.block);
+    if (child.inode == parent.inode) goto release_child;
+    if (child.inode->type == FILE_TYPE_DIRECTORY) {
+        if (child.inode->size != 2 * sizeof(dir_entry_t)) goto release_child;
+    } else if (child.inode->type != FILE_TYPE_FILE || path[strlen(path) - 1] == '/') {
+        goto release_child;
+    }
+
+    uint32_t last_slot = parent.inode->size / sizeof(dir_entry_t) - 1;
+    uint32_t last_number;
+    if (fs_map_block(parent.inode, last_slot / ENTRIES_PER_DIR_BLOCK, 0, &last_number) < 0 ||
+        !last_number) goto release_child;
+
+    cache_block_t *block = cache_get(match.block);
+    if (!block) goto release_child;
+    int block_locked = fs_pin(block);
+    cache_block_t *last_block = cache_get(last_number);
+    if (!last_block) {
+        fs_unpin(block, block_locked);
+        goto release_child;
+    }
+    dir_entry_t *entry = &((dir_entry_t *)block->data)[match.slot];
+    dir_entry_t *last = &((dir_entry_t *)last_block->data)[last_slot % ENTRIES_PER_DIR_BLOCK];
+    *entry = *last;
+    *last = (dir_entry_t){0};
+    cache_mark_dirty(last_block);
+    cache_mark_dirty(block);
+    cache_release(last_block);
+    fs_unpin(block, block_locked);
+
+    parent.inode->size -= sizeof(dir_entry_t);
+    cache_mark_dirty(parent.block);
+    child.inode->type = FILE_TYPE_UNUSED;
+    cache_mark_dirty(child.block);
+    pending_unlink = match.inode;
+    result = 0;
+
+release_child:
+    fs_unpin(child.block, child_locked);
+done:
+    fs_unpin(parent.block, parent_locked);
+    if (result == 0) fs_reclaim_unlinked();
+    return result;
+}
+
+int fs_flush(void) {
+    FS_GUARD;
+    int result = fs_reclaim_unlinked();
+    cache_flush_all();
+    return result;
 }

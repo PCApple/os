@@ -1,6 +1,6 @@
-#include "types.h"
-#include "print.h"
-#include "io.h"
+#ifndef IDE_H
+#define IDE_H
+#include <stdint.h>
 
 //ATA Command/Status Port bit mask
 #define ATA_SR_BSY     0x80    // Busy
@@ -91,6 +91,9 @@
 #define ATA_SECONDARY_CMD_BASE   0x170 // BAR2
 #define ATA_SECONDARY_CTRL_BASE  0x376 // BAR3
 
+#define SECTOR_SIZE 512
+#define DS 0x10 // data segment selector for ide_read/write_sectors
+
 typedef struct IDEChannelRegisters {
    unsigned short base;  // I/O Base.
    unsigned short ctrl;  // Control Base
@@ -110,7 +113,12 @@ typedef struct ide_device {
    unsigned char  Model[41];   // Model in string.
 }ide_device_t;
 
+extern ide_device_t ide_devices[4];
+
+uint8_t ide_flush(uint8_t drive);
+
 void ide_initialize(uint32_t BAR0, uint32_t BAR1, uint32_t BAR2, uint32_t BAR3, uint32_t BAR4);
 uint8_t ide_read_sectors(uint8_t drive, uint32_t lba, uint8_t numsects, uint16_t es, uint32_t edi);
 uint8_t ide_write_sectors(uint8_t drive, uint32_t lba, uint8_t numsects, uint16_t es, uint32_t edi);
+#endif
 
