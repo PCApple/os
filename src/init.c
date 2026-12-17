@@ -40,10 +40,7 @@ void init(unsigned int magic_num, multiboot_info_t* binfo) {
   printk("Scheduler initialized\n");
   cache_init(1);
   printk("Block cache initialized\n");
-  printk("Starting tests...\n");
-  test_block_cache();
-  test_fs();
-  printk("Tests completed.\n");
+  run_kernel_tests();
 
   
   // thread_args_t* args = (thread_args_t*)mem_alloc(0);

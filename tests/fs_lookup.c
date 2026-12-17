@@ -1,18 +1,10 @@
 /* Run the real lookup code with an in-memory cache; no disk or QEMU needed. */
-#include <stdio.h>
-#include <setjmp.h>
+#include "runner.h"
 #include "../src/include/fs.h"
 
 /* These helpers are currently internal to fs.c, so keep declarations local. */
 int fs_lookup_dir_entry_inode_index(inode_t *, const char *);
 int fs_lookup_parent(const char *, inode_handle_t *);
-
-static jmp_buf test_failure;
-
-#define CHECK(expr) do { if (!(expr)) { \
-    fprintf(stderr, "  line %d: %s\n", __LINE__, #expr); \
-    longjmp(test_failure, 1); \
-} } while (0)
 
 enum { BLOCKS = 64, INODE_START = 3, DIRECT = 20, INDIRECT = 21,
        INDIRECT_DATA = 22, DOUBLE = 23, DOUBLE_INNER = 24, DOUBLE_DATA = 25 };
@@ -269,17 +261,8 @@ static void parent_two_handles(unsigned which) {
     unchanged(before);
 }
 
-/* Keep assertion failures local to one case, then reset the fixture for the next.
- * Crashes stop the process directly so GDB retains the failing stack. */
-static int run_case(void (*run)(unsigned), unsigned which) {
-    if (setjmp(test_failure) != 0) return 0;
-    fixture();
-    run(which);
-    return 1;
-}
-
 int main(void) {
-    static const struct { const char *name; void (*run)(unsigned); unsigned count; } groups[] = {
+    static const host_test_group_t groups[] = {
         {"directory arguments (null inode/name, file, unused, empty, empty name)", dir_arguments, 6},
         {"directory levels (direct/indirect/double: miss, first, last, scan)", dir_level, 12},
         {"directory exact names, max length, case, root inode zero", dir_names, 1},
@@ -291,17 +274,5 @@ int main(void) {
         {"parent root inode in another table block", parent_root_elsewhere, 1},
         {"parent cache failures and balanced releases", parent_io_error, 4},
     };
-    unsigned total = 0, failed = 0;
-    for (unsigned g = 0; g < sizeof(groups) / sizeof(groups[0]); ++g) {
-        for (unsigned i = 0; i < groups[g].count; ++i) {
-            printf("RUN  %s [%u]\n", groups[g].name, i);
-            fflush(stdout);
-            int passed = run_case(groups[g].run, i);
-            printf("%s %s [%u]\n", passed ? "PASS" : "FAIL", groups[g].name, i);
-            ++total;
-            failed += !passed;
-        }
-    }
-    printf("%u tests: %u passed, %u failed\n", total, total - failed, failed);
-    return failed ? 1 : 0;
+    return host_run_groups(groups, HOST_TEST_COUNT(groups), fixture);
 }

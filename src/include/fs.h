@@ -29,9 +29,9 @@
     (BLOCK_SIZE / sizeof(uint32_t))
 
 #define MAX_FILE_SIZE \
-    (BLOCK_SIZE * N_DIRECT_POINTERS + \
+    (BLOCK_SIZE * (N_DIRECT_POINTERS + \
     POINTERS_PER_BLOCK * N_INDIRECT_POINTERS + \
-    POINTERS_PER_BLOCK * POINTERS_PER_BLOCK * N_DOUBLE_INDIRECT_POINTERS)
+    POINTERS_PER_BLOCK * POINTERS_PER_BLOCK * N_DOUBLE_INDIRECT_POINTERS))
 
 #define BLOCKS_PER_INODE 32 // Number of blocks allocated per inode, about one block per 16 KB of data 32*512 = 16 KB
 #define BLOCKS_PER_BITMAP_BLOCK (512*8)
@@ -193,6 +193,7 @@ int fs_read(
     uint32_t n_bytes
 );
 
+/* Return bytes written, including a short count on partial progress. */
 int fs_write(
     int fd,
     const char *buf,
@@ -211,6 +212,8 @@ int fs_lseek(
 
 int fs_mkdir(const char *path);
 
+/* Copy one dir_entry_t. Return 1 if more entries remain, 0 for the final
+ * entry, or -1 on error or when the descriptor is already at EOF. */
 int fs_readdir(
     int fd,
     char *buf

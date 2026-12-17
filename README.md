@@ -15,6 +15,13 @@ Changes to the lists trigger a relink, including when a source is removed.
 
 For individual steps, use `make -C src casos` or `make -C src disassemble`.
 
+## Tests
+
+The kernel runs the block-cache and filesystem suites on boot. Their cases live
+in `src/tests/block_cache.c` and `src/tests/filesystem.c`, with a shared runner
+in `src/tests.c` and disk backup and restore helpers in `src/tests/disk_fixture.c`.
+Use a disposable writable ATA drive 1 when running these suites in QEMU.
+
 Run `make -C src test` for the filesystem lookup tests (host GCC on Linux,
 no disk images or QEMU required). They exercise the real `fs.c` and `strings.c`
 with an in-memory cache, checking exact results, sparse direct/indirect/double
@@ -41,3 +48,15 @@ tests fail. Parent lookup expectations follow `fs_create`: absolute paths with
 a nonempty leaf and no trailing slash; the leaf itself need not exist. These
 are regression tests for intended behavior, so existing lookup bugs fail them.
 The cache stub keeps blocks resident; real cache eviction is outside this suite.
+
+### Adding tests
+
+- Add a kernel case to the relevant suite's `cases` array. Kernel cases return
+  `1` for success and `0` for failure, and `REQUIRE` reports a failed assertion.
+  For a new kernel suite, add its source to `src/sources.mk` and call its entry
+  point from `run_kernel_tests()`.
+- Add a host case to its suite's group table. For a new host suite, create a
+  source file under `tests/`, add its basename to `HOST_SUITES` in
+  `tests/Makefile`, and list any additional objects as prerequisites of that
+  suite's executable. Each suite supplies its own `main` and can call
+  `host_run_groups()` with its case table and per-case setup function.

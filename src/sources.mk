@@ -17,6 +17,9 @@ C_SOURCES := \
     gdt.c \
     utils.c \
     tests.c \
+    tests/block_cache.c \
+    tests/disk_fixture.c \
+    tests/filesystem.c \
     block_cache.c \
     disk.c \
     fs.c

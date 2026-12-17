@@ -6,6 +6,7 @@ static cache_block_t *cache;
 static uint8_t drive_number;
 
 cache_block_t *cache_get(uint32_t block_num){
+    if (!cache) return NULL;
     for (int i = 0; i < CACHE_SIZE; i++) {
         if (cache[i].block_num == block_num && (cache[i].flag_bits & PRESENT_FLAG)) {
             return &cache[i];
@@ -24,7 +25,13 @@ cache_block_t *cache_get(uint32_t block_num){
             return &cache[i];
         }
     }
-    // no empty slot, evict next block (round robin policy)
+    // No empty slot. Evict the next unpinned block in round-robin order.
+    uint32_t scanned = 0;
+    while (scanned < CACHE_SIZE && (cache[next_evict_index].flag_bits & LOCKED_FLAG)) {
+        next_evict_index = (next_evict_index + 1) % CACHE_SIZE;
+        scanned++;
+    }
+    if (scanned == CACHE_SIZE) return NULL;
     if (cache[next_evict_index].flag_bits & DIRTY_FLAG) {
         if (disk_write(drive_number, cache[next_evict_index].block_num,
                        cache[next_evict_index].data) != DISK_OK) return NULL;
@@ -49,6 +56,7 @@ void cache_release(cache_block_t *block){
     // nop right now, need to add logic to have proper locking and mult readers and one writer
 }
 void cache_flush_all(void){
+    if (!cache) return;
     for (int i = 0; i < CACHE_SIZE; i++) {
         if (cache[i].flag_bits & DIRTY_FLAG && cache[i].flag_bits & PRESENT_FLAG) {
             if (disk_write(drive_number, cache[i].block_num, cache[i].data) != DISK_OK) continue;
@@ -60,6 +68,7 @@ void cache_flush_all(void){
 void cache_init(uint8_t drive_num){
     drive_number = drive_num;
     cache = (cache_block_t*)mem_kalloc(sizeof(cache_block_t) * CACHE_SIZE);
+    if (!cache) return;
     memset(cache, 0, sizeof(cache_block_t) * CACHE_SIZE);
     next_evict_index = 0;
     for (int i = 0; i < CACHE_SIZE; i++) {
