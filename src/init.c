@@ -7,6 +7,7 @@
 #include "include/ide.h"
 #include "include/block_cache.h"
 #include "include/tests.h"
+#include "include/idt.h"
 
 void init(unsigned int magic_num, multiboot_info_t* binfo) {
   multiboot_info_t* mmap = binfo;
@@ -26,9 +27,9 @@ void init(unsigned int magic_num, multiboot_info_t* binfo) {
   printk("Memory initialization succeeded: total pages = %d\n", mem_ret);
   ide_initialize(0x1F0, 0x3F6, 0x170, 0x376, 0x0);
   printk("IDE initialized\n");
-  //PIC_init();
-  //printk("PIC initialized\n");
-  //idt_init();
+  PIC_init();
+  printk("PIC initialized\n");
+  idt_init();
   //printk("IDT initialized\n");
   
 

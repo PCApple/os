@@ -13,7 +13,10 @@ all: $(PROGS)
 casos: $(PROGS)
 
 $(PROGS): $(OBJS) Makefile sources.mk casos.ld
-	$(LD) -m elf_i386 -T casos.ld -o $@ $(OBJS)
+	$(LD) -m elf_i386 -T casos.ld --wrap=mem_kalloc --wrap=mem_kfree --wrap=irq_handler -o $@ $(OBJS)
+
+scheduler.o: CFLAGS += -fstack-protector-strong -mstack-protector-guard=global
+scheduler.o: Makefile
 
 # Share the build's source list; preserve directories to avoid name collisions.
 disassemble: $(PROGS)

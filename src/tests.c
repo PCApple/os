@@ -5,6 +5,7 @@ void run_kernel_tests(void) {
     printk("Starting tests...\n");
     test_block_cache();
     test_fs();
+    test_scheduler();
     printk("Tests completed.\n");
 }
 

@@ -1,7 +1,4 @@
 #include "include/fs.h"
-#include "include/strings.h"
-#include "include/block_cache.h"
-#include "include/disk.h"
 
 #if !__STDC_HOSTED__
 #include "include/scheduler.h"

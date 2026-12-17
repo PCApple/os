@@ -17,10 +17,18 @@ For individual steps, use `make -C src casos` or `make -C src disassemble`.
 
 ## Tests
 
-The kernel runs the block-cache and filesystem suites on boot. Their cases live
-in `src/tests/block_cache.c` and `src/tests/filesystem.c`, with a shared runner
-in `src/tests.c` and disk backup and restore helpers in `src/tests/disk_fixture.c`.
-Use a disposable writable ATA drive 1 when running these suites in QEMU.
+The kernel runs block-cache, filesystem, and scheduler tests on boot. Their
+cases live under `src/tests/`, with a shared runner in `src/tests.c`. Use a
+disposable writable ATA drive 1 for the disk-backed tests in QEMU.
+
+Run `make -C tests scheduler` to run just the scheduler suite headlessly in
+QEMU without disk images. It uses the same cases as the boot suite. Cases in
+`src/tests/scheduler_cases.c` cover the ready heap, RMS admission, budget
+and period updates, task slot reuse, context switches, and allocation failures.
+The fixture masks hardware interrupts so cases can drive ticks deterministically
+and enter the real IRQ0 assembly stub with a software interrupt. The target
+prints each result and exits nonzero on a failed case, guest crash, or timeout.
+The regressions for existing scheduler bugs fail until those bugs are fixed.
 
 Run `make -C src test` for the filesystem lookup tests (host GCC on Linux,
 no disk images or QEMU required). They exercise the real `fs.c` and `strings.c`
@@ -55,6 +63,9 @@ The cache stub keeps blocks resident; real cache eviction is outside this suite.
   `1` for success and `0` for failure, and `REQUIRE` reports a failed assertion.
   For a new kernel suite, add its source to `src/sources.mk` and call its entry
   point from `run_kernel_tests()`.
+- Add a scheduler regression to the `scheduler_cases` table in
+  `src/tests/scheduler_cases.c`. The runner resets the scheduler and test allocator
+  before every case.
 - Add a host case to its suite's group table. For a new host suite, create a
   source file under `tests/`, add its basename to `HOST_SUITES` in
   `tests/Makefile`, and list any additional objects as prerequisites of that

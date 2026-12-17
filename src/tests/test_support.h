@@ -17,6 +17,7 @@ typedef struct {
 
 void test_block_cache(void);
 void test_fs(void);
+unsigned test_scheduler(void);
 
 unsigned run_kernel_cases(const kernel_test_case_t *cases, unsigned count,
                           int (*prepare)(void));

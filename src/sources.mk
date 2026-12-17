@@ -20,6 +20,8 @@ C_SOURCES := \
     tests/block_cache.c \
     tests/disk_fixture.c \
     tests/filesystem.c \
+    tests/scheduler_cases.c \
+    tests/scheduler_fixture.c \
     block_cache.c \
     disk.c \
     fs.c
