@@ -2,7 +2,7 @@
 #define __PIT_H__
 #include <stdint.h>
 #include "io.h"
-#include "int.h"
+#include "idt.h"
 
 #define PIT_CH0       0x40
 #define PIT_CH1       0x41

@@ -179,7 +179,7 @@ static int kernel_disk_interface(void) {
 }
 
 /* Back up the scratch range, run kernel tests, then restore and verify the original data. */
-void test_block_cache(void) {
+void test_block_cache(suite_result_t *result) {
     static const kernel_test_case_t cases[] = {
         {"hit, release retention, flush and reload", kernel_hit_release},
         {"mixed and repeated flush", kernel_flush},
@@ -187,6 +187,7 @@ void test_block_cache(void) {
         {"empty slots, release retention and clean round-robin eviction", kernel_empty_slot},
         {"multi-sector disk interface", kernel_disk_interface},
     };
+    *result = (suite_result_t){.name = "Disk cache", .total = TEST_COUNT(cases)};
     disk_info_t info;
     if (disk_get_info(CACHE_DRIVE, &info) != DISK_OK ||
         info.sector_count <= DISK_TEST_BLOCKS) {
@@ -199,13 +200,15 @@ void test_block_cache(void) {
     cache_flush_all();
     if (!test_backup_sectors(CACHE_DRIVE, scratch_start, DISK_TEST_BLOCKS,
                              saved_sectors)) {
+        result->aborted = 1;
         printk("Disk cache tests ABORTED: backup read failed.\n");
         return;
     }
-    unsigned failed = run_kernel_cases(cases, TEST_COUNT(cases), prepare_disk);
+    unsigned failed = run_kernel_cases(result, cases, prepare_disk);
     /* Finish cache writes before restoring; leave no stale scratch entries. */
     unsigned restore_failed = !test_drain_cache(scratch_start);
     restore_failed += test_restore_sectors(CACHE_DRIVE, scratch_start,
                                            DISK_TEST_BLOCKS, saved_sectors);
+    result->restore_errors = restore_failed;
     printk("Disk cache tests: %d failed; restore errors: %d\n", failed, restore_failed);
 }

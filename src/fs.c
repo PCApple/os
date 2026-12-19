@@ -2,6 +2,7 @@
 
 #if !__STDC_HOSTED__
 #include "include/scheduler.h"
+#include "include/thread.h"
 #define FS_FD_TABLES (MAX_TASKS + 1)
 #else
 #define FS_FD_TABLES 1

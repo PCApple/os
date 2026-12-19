@@ -3,16 +3,9 @@
 #include <stdint.h>
 #include "tcb.h"
 #include "heap.h"
-#include "io.h"
-#include "mem.h"
-#include "pic.h"
-#include "print.h"
-#include "utils.h"
-
 
 #define IDLE_PRIO 0xFFFFFFFE
 #define ZOMBIE_PRIO 0xFFFFFFFF
-#define MAX_TASKS 64 // why not
 #define USER_CS 0x1B
 
 
@@ -108,12 +101,6 @@ static const double rms_utilization_table[] = {
 };
 
 extern scheduler_t scheduler;
-extern tcb_t * tcb_array;
-extern uint32_t tcb_count;
-
-// thread management
-int thread_init();
-tcb_t* thread_get_new_tcb();
 
 
 // basic stuff

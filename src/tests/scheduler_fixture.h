@@ -2,6 +2,7 @@
 #define SCHEDULER_TEST_FIXTURE_H
 
 #include "../include/thread.h"
+#include "../include/scheduler.h"
 #include "test_support.h"
 
 int reset_scheduler_fixture(void);

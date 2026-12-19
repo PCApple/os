@@ -3,7 +3,9 @@ My operating system
 Run `./build.sh` from the repository root to build `casos` in that root and generate
 disassembly in `src/dissasm/`. If the boot image is mounted at `/mnt/casos`,
 the script also copies the kernel into its boot directory. Run `./run.sh`
-to launch QEMU using the disk images in `src/`.
+or `./run.sh normal` to boot QEMU using the disk images in `src/`.
+Run `./run.sh gdbgui` to start QEMU paused and open gdbgui with kernel
+symbols. Use `continue` in GDB to boot. Stopping the gdbgui server stops QEMU.
 
 Run `./clean.sh` to remove object files, dependency files, editor backups,
 disassembly, and the built `casos` binary. Source files and disk images are kept.

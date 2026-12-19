@@ -1,6 +1,5 @@
 #include "scheduler_fixture.h"
-#include "../include/int.h"
-#include "../include/strings.h"
+#include "../include/idt.h"
 #ifdef SCHEDULER_STANDALONE
 #include <stdarg.h>
 #define DEBUG_CONSOLE 0xe9
@@ -133,7 +132,7 @@ int reset_scheduler_fixture(void) {
     return 1;
 }
 
-unsigned test_scheduler(void) {
+unsigned test_scheduler(suite_result_t *result) {
     uint32_t flags = interrupt_flags();
     __asm__ volatile ("cli" : : : "memory");
     scheduler_t saved_scheduler = scheduler;
@@ -162,7 +161,8 @@ unsigned test_scheduler(void) {
     __asm__ volatile ("lidt %0" : : "m"(idtr) : "memory");
 
     printk("Scheduler tests\n");
-    unsigned failed = run_kernel_cases(scheduler_cases, scheduler_case_count,
+    *result = (suite_result_t){.name = "Scheduler", .total = scheduler_case_count};
+    unsigned failed = run_kernel_cases(result, scheduler_cases,
                                        reset_scheduler_fixture);
     printk("Scheduler tests: %d passed, %d failed\n",
            (int)(scheduler_case_count - failed), (int)failed);
@@ -179,7 +179,10 @@ unsigned test_scheduler(void) {
 
 #ifdef SCHEDULER_STANDALONE
 void init(void) {
-    outl(test_scheduler() ? 0x11 : 0x10, DEBUG_EXIT);
+    suite_result_t result;
+    unsigned failed = test_scheduler(&result);
+    print_test_progress(&result, 1);
+    outl(failed ? 0x11 : 0x10, DEBUG_EXIT);
     for (;;) __asm__ volatile ("cli; hlt");
 }
 #endif

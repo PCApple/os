@@ -7,9 +7,6 @@
 #include "mem.h"
 #include "pit.h"
 #include "fs.h"
-#include "mem.h"
-#include "fs.h"
-#include "print.h"
 
 typedef struct test_args {
   uint32_t secs; // seconds to run

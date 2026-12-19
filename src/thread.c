@@ -1,23 +1,62 @@
 #include "include/thread.h"
+#include "include/scheduler.h"
+#include "include/mem.h"
+#include "include/tcb.h"
+#include "include/utils.h"
 
+tcb_t * tcb_array;
+uint32_t tcb_count;
+
+int thread_init() {
+  tcb_array = (tcb_t*) mem_kalloc(MAX_TASKS*sizeof(tcb_t)); // get a page to store TCBs
+  memset(tcb_array, 0, MAX_TASKS*sizeof(tcb_t));
+  if (!tcb_array) return -1;
+  tcb_count = 0;
+  return 0;
+}
+tcb_t* thread_get_new_tcb() {
+  uint32_t flags = irq_save();
+  if (tcb_count >= MAX_TASKS){
+    irq_restore(flags);
+    return NULL;
+  }
+  for (int i = 0; i < MAX_TASKS; i++){
+    if (tcb_array[i].state == UNUSED){
+      tcb_count++;
+      tcb_array[i].state = SETUP;
+      irq_restore(flags);
+      return &tcb_array[i];
+    }
+  }
+  irq_restore(flags);
+  return NULL;  
+}
 // Creates a new thread that will execute the function `func` with the given arguments `args.args`.
 // @param func the function to execute in the new thread
 // @param args the arguments to pass to the function, including the period and budget, and the actual arguments to the function
 // @return the thread ID of the newly created thread, or -1 on failure
 int thread_create(void *func, thread_args_t *args) {
-  if (tcb_count >= MAX_TASKS) return -1;
+  uint32_t flags = irq_save();
+  if (tcb_count >= MAX_TASKS){
+    irq_restore(flags);    
+    return -1;
+
+  } 
   uint32_t c = args->c;
   uint32_t t = args->t;
-  void* frame = mem_kalloc(PAGE_SIZE);
-  if (frame == NULL) return -1; /* allocation failed */
-  void* new_stack = (void*)((char*)frame + PAGE_SIZE); /* allocate stack for new thread */
+  void* frame = mem_kalloc(PAGE_PAYLOAD_SIZE);
+  if (frame == NULL){
+    irq_restore(flags);
+    return -1;
+  }/* allocation failed */
+  void* new_stack = (void*)((char*)frame + PAGE_PAYLOAD_SIZE); /* allocate stack for new thread */
   tcb_t* new_tcb = thread_get_new_tcb();
   if (!new_tcb){
+    
     mem_kfree(frame);
+    irq_restore(flags);
     return -1;
   }
-  __asm__ volatile ("pushfl");
-  __asm__ volatile ("cli");
   new_tcb->tid = scheduler.next_id;
   scheduler.next_id = scheduler.next_id + 1;
   if (scheduler.current) {
@@ -26,7 +65,6 @@ int thread_create(void *func, thread_args_t *args) {
   else {
     new_tcb->pid = 0; // main pid
   }
-  __asm__ volatile ("popfl");
   new_tcb->state = INITIALIZED;
   new_tcb->eip = (void*) func;
   new_tcb->esp = (void*) new_stack;
@@ -40,7 +78,11 @@ int thread_create(void *func, thread_args_t *args) {
   int revalue = scheduler_create_task(new_tcb, t);
   if (revalue < 0) {
     mem_kfree(frame);
+    memset(new_tcb,0,sizeof(tcb_t));
+    irq_restore(flags);
     return -1;
   }
-  return new_tcb->tid;
+  int ret_val = new_tcb->tid;
+  irq_restore(flags);
+  return ret_val;
 }

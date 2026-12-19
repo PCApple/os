@@ -1,8 +1,12 @@
 #include "include/scheduler.h"
+#include "include/thread.h"
+#include "include/mem.h"
+#include "include/utils.h"
+#include "include/pic.h"
 #include "include/strings.h"
+
 scheduler_t scheduler;
-tcb_t * tcb_array;
-uint32_t tcb_count;
+
 
 // switches to the new stack
 // @param the address of the old stack pointer
@@ -12,17 +16,7 @@ extern void first_context_switch(void* new_sp);
 
 
 
-int thread_init() {
-  tcb_array = (tcb_t*) mem_kalloc(PAGE_SIZE); // get a page to store TCBs
-  memset(tcb_array, 0, PAGE_SIZE);
-  if (!tcb_array) return -1;
-  tcb_count = 0;
-  return 0;
-}
-tcb_t* thread_get_new_tcb() {
-  if (tcb_count >= MAX_TASKS) return NULL;
-  return &tcb_array[tcb_count++];
-}
+
 int scheduler_get_idx_by_tid(uint32_t tid) {
     for (int i = 0; i < scheduler.size; i++) {
         heap_node_t *node = &scheduler.run_queue[i];
@@ -77,16 +71,17 @@ int scheduler_test_utilization(uint32_t c, uint32_t t) {
 void scheduler_thread_clean(){
     for (int i = 0; i < scheduler.zombie_queue_size; i++) {
         tcb_t* tcb = scheduler.zombie_queue[i];
-        memset(tcb->frame, 0, PAGE_SIZE);
+        memset(tcb->frame, 0, PAGE_PAYLOAD_SIZE);
         mem_kfree(tcb->frame);
         memset(tcb, 0, sizeof(tcb_t));
+        tcb_count--;
     }
     scheduler.zombie_queue_size = 0;
 }
 // cleans up and zombie threads AND THEN sets the current thread to zombie(it wont be cleared until the next context switch), then preempts
 void scheduler_thread_exit(){
+    __asm__ volatile ("cli" ::: "memory");
     tcb_t* curr = scheduler.current;
-    __asm__ volatile ("cli");
     scheduler_thread_clean();
     curr->state = ZOMBIE;
     int idx = scheduler_get_idx_by_tid(curr->tid);
@@ -97,7 +92,7 @@ void scheduler_thread_exit(){
     scheduler_preempt();
 }
 void thread_stub(void* eip, void* args){
-    __asm__ volatile ("sti"); // sets the int flag if not already
+    __asm__ volatile ("sti" ::: "memory");
     ((void (*)(void*))eip)(args);
     scheduler_thread_exit();
 }
@@ -118,31 +113,38 @@ int scheduler_init_stack(tcb_t* task) {
     return 0;
 }
 int scheduler_preempt(){
+    uint32_t flags = irq_save();
     tcb_t *current;
     int next_idx;
     current = scheduler.current;
     next_idx = scheduler_find_next();
     if (next_idx == -1) {
+        irq_restore(flags);
         return -1;
     }
     if (next_idx == -2) { // no other runnable task
+        irq_restore(flags);
         return 0;
     }
     if (scheduler.current == scheduler.run_queue[next_idx].obj) // if its the same task, no need to switch
     {
+        irq_restore(flags);
         return 0;
     }
     tcb_t *next = scheduler.run_queue[next_idx].obj;
     if (next == NULL) {
+        irq_restore(flags);
         return -1;
     }
     if (next->state == INITIALIZED){
         scheduler_init_stack(next);
     }
     scheduler_context_switch(current, next);
+    irq_restore(flags);
     return 0;
 }
 void scheduler_context_switch(tcb_t *prev, tcb_t *next) {
+    uint32_t flags = irq_save();
     char prev_buf[10];
     char next_buf[10];
     char period_buf[10];
@@ -170,6 +172,7 @@ void scheduler_context_switch(tcb_t *prev, tcb_t *next) {
     else {
         context_switch(&prev->esp, next->esp);
     }
+    irq_restore(flags);
 }
 
 // adds task to heap
@@ -177,18 +180,19 @@ void scheduler_context_switch(tcb_t *prev, tcb_t *next) {
 // @param prio priority of the task, set it to the period
 // @return 0 if success, -1 if fail because either too many tasks or not schedulable
 int scheduler_create_task(tcb_t* task, uint32_t prio) {
-    __asm__ volatile ("pushfl");
-    __asm__ volatile ("cli");
+    uint32_t flags = irq_save();
     if (scheduler.size >= MAX_TASKS) {
+        irq_restore(flags);
         return -1; // too many tasks
     }
     int is_schedulable = scheduler_test_utilization(task->c, task->t);
     if (is_schedulable < 0) {
+        irq_restore(flags);
         return -1; // not schedulable
     }
     heap_insert(&scheduler.run_queue[0], task, prio);
     scheduler.size++;
-    __asm__ volatile ("popfl");
+    irq_restore(flags);
     return 0;
 }
 uint32_t scheduler_check_wait_queue(){
@@ -275,8 +279,8 @@ int scheduler_init(){
     tcb_t *idle = (tcb_t*) thread_get_new_tcb();
     if (!idle) return -1;
     idle->is_idle = 1;
-    void* frame = mem_kalloc(PAGE_SIZE);
-    void* new_stack = frame + PAGE_SIZE; // allocate stack for new thread
+    void* frame = mem_kalloc(PAGE_PAYLOAD_SIZE);
+    void* new_stack = frame + PAGE_PAYLOAD_SIZE; // allocate stack for new thread
     idle->tid = 0;
     idle->pid = 0; // main pid
     idle->c = 1;
@@ -286,16 +290,26 @@ int scheduler_init(){
     idle->eip = (void*) scheduler_busy_run;
     idle->esp = (void*) new_stack;
     idle->frame = frame;
-    scheduler_create_task(idle, idle->t);
-    scheduler_init_stack(idle);
+    int fail = scheduler_create_task(idle, idle->t);
+    if (fail) {
+        mem_kfree(frame);
+        memset(idle,0,sizeof(tcb_t));
+        return -1;        
+    }
+    fail = scheduler_init_stack(idle);
+    if (fail) {
+        mem_kfree(frame);
+        memset(idle,0,sizeof(tcb_t));
+        return -1;        
+    }
     idle->state = RUNNING; // me when I lie
     scheduler.current = idle;
     return 0;
 }
 void scheduler_run() {
-    __asm__ volatile ("cli");
+    __asm__ volatile ("cli" ::: "memory");
     scheduler_preempt();
-    __asm__ volatile ("sti");
+   __asm__ volatile ("sti" ::: "memory");
 }
 
 
