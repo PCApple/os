@@ -78,6 +78,7 @@ int thread_create(void *func, thread_args_t *args) {
   int revalue = scheduler_create_task(new_tcb, t);
   if (revalue < 0) {
     mem_kfree(frame);
+    tcb_count--;
     memset(new_tcb,0,sizeof(tcb_t));
     irq_restore(flags);
     return -1;

@@ -8,7 +8,7 @@
 int reset_scheduler_fixture(void);
 int irq_preserves_registers(void);
 uint32_t interrupt_flags(void);
-void fail_next_allocation(void);
+void fail_allocation(unsigned nth);
 
 /* Internal entry points exercised by the scheduler tests. */
 uint32_t scheduler_check_wait_queue(void);

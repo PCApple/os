@@ -2,6 +2,7 @@
 #include "../include/idt.h"
 #ifdef SCHEDULER_STANDALONE
 #include <stdarg.h>
+#include "../include/strings.h"
 #define DEBUG_CONSOLE 0xe9
 #define DEBUG_EXIT 0xf4
 #else
@@ -12,9 +13,9 @@ extern void __real_irq_handler(uint8_t number);
 
 /* The scheduler only requests one page at a time. A small resettable pool
  * keeps allocation failure and reclamation deterministic across cases. */
-static uint8_t pages[4][PAGE_SIZE] __attribute__((aligned(16)));
+static uint8_t pages[6][PAGE_SIZE] __attribute__((aligned(16)));
 static uint8_t page_used[TEST_COUNT(pages)];
-static int allocation_fails;
+static unsigned allocation_fails;
 static unsigned irq_number;
 static int fixture_active;
 
@@ -24,7 +25,7 @@ void *__wrap_mem_kalloc(size_t size) {
 #ifndef SCHEDULER_STANDALONE
     if (!fixture_active) return __real_mem_kalloc(size);
 #endif
-    if (allocation_fails) {
+    if (allocation_fails && --allocation_fails == 0) {
         allocation_fails = 0;
         return NULL;
     }
@@ -49,8 +50,8 @@ int __wrap_mem_kfree(void *address) {
     return -1;
 }
 
-void fail_next_allocation(void) {
-    allocation_fails = 1;
+void fail_allocation(unsigned nth) {
+    allocation_fails = nth;
 }
 
 #ifdef SCHEDULER_STANDALONE

@@ -24,13 +24,12 @@ typedef struct cxt {
 typedef struct scheduler {
     uint8_t has_switched;
     uint32_t next_id;
-    heap_node_t run_queue[MAX_TASKS]; // void* = tcb_t*
+    heap_t* run_queue;
     tcb_t* wait_queue[MAX_TASKS];
     tcb_t* zombie_queue[MAX_TASKS];
     uint32_t wait_queue_size;
     uint32_t zombie_queue_size;
     tcb_t *current;
-    uint32_t size;
 } scheduler_t;
 
 static const double rms_utilization_table[] = {

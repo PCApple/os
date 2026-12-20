@@ -18,8 +18,8 @@ extern void first_context_switch(void* new_sp);
 
 
 int scheduler_get_idx_by_tid(uint32_t tid) {
-    for (int i = 0; i < scheduler.size; i++) {
-        heap_node_t *node = &scheduler.run_queue[i];
+    for (int i = 0; i < scheduler.run_queue->size; i++) {
+        heap_node_t *node = &scheduler.run_queue->buffer[i];
         tcb_t *tcb = (tcb_t *)node->obj;
         if (tcb->tid == tid) {
             return i;
@@ -30,10 +30,10 @@ int scheduler_get_idx_by_tid(uint32_t tid) {
 //finds the next runnable task
 // @return the index of the next runnable task in the prio queue, -1 if fail
 int scheduler_find_next() {
-    if (scheduler.size == 0) {
-        return -1;
-    }
-    tcb_t* min_tcb = scheduler.run_queue[0].obj;
+    if (!scheduler.run_queue) return -1;
+    heap_node_t *root = heap_peek(scheduler.run_queue);
+    if (!root) return -1;
+    tcb_t *min_tcb = root->obj;
     if (min_tcb == NULL) {
         return -1;
     }
@@ -44,7 +44,7 @@ int scheduler_find_next() {
 }
 
 // finds the next runnable task and context switches to it
-
+// TODO: need to check if harmonic
 // will test if a task is schedulable
 // @param c the computation time of the task
 // @param t the period of the task
@@ -55,9 +55,16 @@ int scheduler_test_utilization(uint32_t c, uint32_t t) {
     }
     double utilization = (double)c / (double)t;
     int valid_threads = 0;
-    for (int i = 0; i < scheduler.size; i++) {
-        heap_node_t *node = &scheduler.run_queue[i];
+    for (int i = 0; i < scheduler.run_queue->size; i++) {
+        heap_node_t *node = &scheduler.run_queue->buffer[i];
         tcb_t *tcb = (tcb_t *)node->obj;
+        if (!tcb->is_idle){
+            utilization += (double)tcb->c / (double)tcb->t;
+            valid_threads++;
+        }
+    }
+    for (int i = 0; i < scheduler.wait_queue_size; i++) {
+        tcb_t *tcb = scheduler.wait_queue[i];
         if (!tcb->is_idle){
             utilization += (double)tcb->c / (double)tcb->t;
             valid_threads++;
@@ -73,6 +80,21 @@ int scheduler_test_utilization(uint32_t c, uint32_t t) {
     }
     return 0; // schedulable
 }
+// A new worker can outrank the running thread before its next tick.
+// Move the selected node to the root, shifting its ancestors down one
+// level. Both child subtrees remain heaps for heap_remove to sift down.
+static void remove_running_task(unsigned index) {
+    heap_t *queue = scheduler.run_queue;
+    heap_node_t running = queue->buffer[index];
+    while (index > 0) {
+        unsigned parent = (index - 1) / 2;
+        queue->buffer[index] = queue->buffer[parent];
+        index = parent;
+    }
+    queue->buffer[0] = running;
+    heap_remove(queue);
+}
+
 // cleans up zombie threads
 void scheduler_thread_clean(){
     for (int i = 0; i < scheduler.zombie_queue_size; i++) {
@@ -91,8 +113,8 @@ void scheduler_thread_exit(){
     scheduler_thread_clean();
     curr->state = ZOMBIE;
     int idx = scheduler_get_idx_by_tid(curr->tid);
-    heap_remove(&scheduler.run_queue[0], &scheduler.run_queue[idx]);
-    scheduler.size--;
+    if (idx < 0) __builtin_trap();
+    remove_running_task(idx);
     scheduler.zombie_queue[scheduler.zombie_queue_size] = curr;
     scheduler.zombie_queue_size++;
     scheduler_preempt();
@@ -132,12 +154,12 @@ int scheduler_preempt(){
         irq_restore(flags);
         return 0;
     }
-    if (scheduler.current == scheduler.run_queue[next_idx].obj) // if its the same task, no need to switch
+    if (scheduler.current == scheduler.run_queue->buffer[next_idx].obj) // if its the same task, no need to switch
     {
         irq_restore(flags);
         return 0;
     }
-    tcb_t *next = scheduler.run_queue[next_idx].obj;
+    tcb_t *next = scheduler.run_queue->buffer[next_idx].obj;
     if (next == NULL) {
         irq_restore(flags);
         return -1;
@@ -187,7 +209,7 @@ void scheduler_context_switch(tcb_t *prev, tcb_t *next) {
 // @return 0 if success, -1 if fail because either too many tasks or not schedulable
 int scheduler_create_task(tcb_t* task, uint32_t prio) {
     uint32_t flags = irq_save();
-    if (scheduler.size >= MAX_TASKS) {
+    if (!scheduler.run_queue || scheduler.run_queue->size + scheduler.wait_queue_size >= scheduler.run_queue->capacity) {
         irq_restore(flags);
         return -1; // too many tasks
     }
@@ -196,21 +218,18 @@ int scheduler_create_task(tcb_t* task, uint32_t prio) {
         irq_restore(flags);
         return -1; // not schedulable
     }
-    heap_insert(&scheduler.run_queue[0], task, prio);
-    scheduler.size++;
+    int result = heap_insert(scheduler.run_queue, task, prio);
     irq_restore(flags);
-    return 0;
+    return result;
 }
 uint32_t scheduler_check_wait_queue(){
     uint32_t write_idx = 0;
     for (int read_idx = 0; read_idx < scheduler.wait_queue_size; read_idx++) {
         tcb_t* tcb = scheduler.wait_queue[read_idx];
         tcb->period_cnt++;
-        if (tcb->period_cnt % tcb->t == 0) {
-            tcb->period_cnt++;
+        if (tcb->period_cnt % tcb->t == 0 &&
+            heap_insert(scheduler.run_queue, tcb, tcb->t) == 0) {
             tcb->budget = tcb->c;
-            heap_insert(&scheduler.run_queue[0], tcb, tcb->t);
-            scheduler.size++;
         }
         else {
             scheduler.wait_queue[write_idx++] = tcb;
@@ -225,36 +244,26 @@ uint32_t scheduler_check_wait_queue(){
 
 // called when irq0 is triggered. Will handle timer ticks
 void scheduler_handle_tick(void) {
-    // update periods and budgets
-    uint8_t marked_for_removal[MAX_TASKS];
-    uint8_t removal_cnt = 0;
-    for (int i = 0; i < scheduler.size; i++) {
-        tcb_t* tcb = (tcb_t*)scheduler.run_queue[i].obj;
-        
-        if (tcb != NULL) {
-            tcb->period_cnt++;
-            if (tcb->period_cnt % tcb->t == 0) {
-                //  tcb->period_cnt = 0;
-                tcb->budget = tcb->c;
-                continue;
-            }
-            // remove one budget
-            if (tcb->budget > 0 && tcb->state == RUNNING && !tcb->is_idle) {
-                tcb->budget--;
-                if (tcb->budget == 0) {
-                  marked_for_removal[removal_cnt++] = i;
-                }
-            }
+    heap_t *queue = scheduler.run_queue;
+    unsigned expired = queue->size;
+    for (unsigned i = 0; i < queue->size; ++i) {
+        tcb_t *task = queue->buffer[i].obj;
+        ++task->period_cnt;
+        if (task->period_cnt % task->t == 0) {
+            task->budget = task->c;
+        } else if (task == scheduler.current && !task->is_idle && task->budget) {
+            if (--task->budget == 0) expired = i;
         }
     }
-    scheduler_check_wait_queue();
-    for (int j = 0; j < removal_cnt; j++) {
-        tcb_t* tcb = (tcb_t*)scheduler.run_queue[marked_for_removal[j]].obj;
-        heap_remove(&scheduler.run_queue[0], &scheduler.run_queue[marked_for_removal[j]]);
-        scheduler.size--;
-        scheduler.wait_queue[scheduler.wait_queue_size++] = tcb;
-        
+
+    // Remove before wakeups reorder the heap. Only old waiters advance this tick.
+    tcb_t *waiting = NULL;
+    if (expired < queue->size) {
+        waiting = queue->buffer[expired].obj;
+        remove_running_task(expired);
     }
+    scheduler_check_wait_queue();
+    if (waiting) scheduler.wait_queue[scheduler.wait_queue_size++] = waiting;
     pic_send_eoi(0);
     //__asm__ volatile ("sti");
     scheduler_preempt();
@@ -268,25 +277,17 @@ void scheduler_busy_run(void* args){
     }
 }
 int scheduler_init(){
-    scheduler.size = 0;
-    scheduler.has_switched = 0;
-    scheduler.current = NULL;
-    scheduler.next_id = 1;
-    int i = 0;
-    for (i = 0; i < MAX_TASKS; i++) {
-        scheduler.run_queue[i].obj = 0;
-        scheduler.run_queue[i].prio = 0;
-        scheduler.wait_queue[i] = 0;
-        scheduler.zombie_queue[i] = 0;
-    }
-    scheduler.zombie_queue_size = 0;
-    scheduler.wait_queue_size = 0;
-    // create a tcb for the idle task
-    tcb_t *idle = (tcb_t*) thread_get_new_tcb();
-    if (!idle) return -1;
+    scheduler = (scheduler_t){.next_id = 1};
+    scheduler.run_queue = mem_kalloc(sizeof(heap_t));
+    if (!scheduler.run_queue) return -1;
+    if (heap_init(scheduler.run_queue, MAX_TASKS) < 0) goto fail_queue;
+
+    tcb_t *idle = thread_get_new_tcb();
+    if (!idle) goto fail_buffer;
+    void *frame = mem_kalloc(PAGE_PAYLOAD_SIZE);
+    if (!frame) goto fail_idle;
+    void *new_stack = (uint8_t *)frame + PAGE_PAYLOAD_SIZE;
     idle->is_idle = 1;
-    void* frame = mem_kalloc(PAGE_PAYLOAD_SIZE);
-    void* new_stack = frame + PAGE_PAYLOAD_SIZE; // allocate stack for new thread
     idle->tid = 0;
     idle->pid = 0; // main pid
     idle->c = 1;
@@ -296,21 +297,23 @@ int scheduler_init(){
     idle->eip = (void*) scheduler_busy_run;
     idle->esp = (void*) new_stack;
     idle->frame = frame;
-    int fail = scheduler_create_task(idle, idle->t);
-    if (fail) {
+    if (scheduler_init_stack(idle) < 0 || scheduler_create_task(idle, idle->t) < 0) {
         mem_kfree(frame);
-        memset(idle,0,sizeof(tcb_t));
-        return -1;        
+        goto fail_idle;
     }
-    fail = scheduler_init_stack(idle);
-    if (fail) {
-        mem_kfree(frame);
-        memset(idle,0,sizeof(tcb_t));
-        return -1;        
-    }
-    idle->state = RUNNING; // me when I lie
+    idle->state = RUNNING;
     scheduler.current = idle;
     return 0;
+
+fail_idle:
+    memset(idle, 0, sizeof(*idle));
+    --tcb_count;
+fail_buffer:
+    heap_destroy(scheduler.run_queue);
+fail_queue:
+    mem_kfree(scheduler.run_queue);
+    scheduler.run_queue = NULL;
+    return -1;
 }
 void scheduler_run() {
     __asm__ volatile ("cli" ::: "memory");

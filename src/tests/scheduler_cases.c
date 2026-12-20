@@ -10,45 +10,62 @@ static int start_scheduler(void) {
 
 static int idle_is_selected(void) {
     REQUIRE(start_scheduler());
-    REQUIRE(scheduler.size == 1);
+    REQUIRE(scheduler.run_queue->size == 1);
     REQUIRE(scheduler.current && scheduler.current->is_idle);
     REQUIRE(scheduler_find_next() == 0);
-    REQUIRE(scheduler.run_queue[0].obj == scheduler.current);
+    REQUIRE(scheduler.run_queue->buffer[0].obj == scheduler.current);
     return 1;
 }
 
 static int heap_removes_in_order(void) {
     tcb_t tasks[7] = {0};
-    heap_node_t heap[TEST_COUNT(tasks) + 1] = {0};
+    heap_t heap;
+    REQUIRE(heap_init(&heap, TEST_COUNT(tasks)) == 0);
     for (unsigned i = 0; i < TEST_COUNT(tasks); ++i)
-        REQUIRE(heap_insert(heap, &tasks[i], i + 1) == 0);
+        REQUIRE(heap_insert(&heap, &tasks[i], i + 1) == 0);
 
-    for (unsigned count = TEST_COUNT(tasks); count > 0; --count) {
-        REQUIRE(heap[0].prio == TEST_COUNT(tasks) + 1 - count);
-        REQUIRE(heap_remove(heap, &heap[0]) == 0);
-        for (unsigned i = 1; i < count - 1; ++i)
-            REQUIRE(heap[(i - 1) / 2].prio <= heap[i].prio);
+    for (unsigned i = 0; i < TEST_COUNT(tasks); ++i) {
+        REQUIRE(heap_peek(&heap) && heap_peek(&heap)->obj == &tasks[i]);
+        REQUIRE(heap_peek(&heap)->prio == i + 1);
+        REQUIRE(heap_remove(&heap) == 0);
+        for (unsigned j = 1; j < heap.size; ++j)
+            REQUIRE(heap.buffer[(j - 1) / 2].prio <= heap.buffer[j].prio);
     }
-    REQUIRE(get_heap_size(heap) == 0);
+    REQUIRE(heap.size == 0 && !heap_peek(&heap));
+    REQUIRE(heap_remove(&heap) == -1);
+    heap_destroy(&heap);
     return 1;
 }
 
-static int heap_scan_stays_inside_run_queue(void) {
-    tcb_t task = {0};
-    for (unsigned i = 0; i < MAX_TASKS; ++i)
-        scheduler.run_queue[i] = (heap_node_t){&task, i};
-    scheduler.size = MAX_TASKS;
+static int init_test_queue(void) {
+    static heap_t queue;
+    scheduler.run_queue = &queue;
+    return heap_init(&queue, MAX_TASKS) == 0;
+}
 
-    /* The wait queue physically follows the run queue. Its contents must
-     * never contribute to the run queue length, even when ready slots fill. */
-    scheduler.wait_queue[0] = &task;
-    REQUIRE(get_heap_size(scheduler.run_queue) == MAX_TASKS);
+static int fill_run_queue(tcb_t *task) {
+    REQUIRE(init_test_queue());
+    for (unsigned i = 0; i < MAX_TASKS; ++i)
+        REQUIRE(heap_insert(scheduler.run_queue, task, i) == 0);
+    return 1;
+}
+
+static int heap_respects_capacity(void) {
+    tcb_t task = {0};
+    REQUIRE(fill_run_queue(&task));
+    heap_node_t *guard = &scheduler.run_queue->buffer[MAX_TASKS];
+    /* The fixture allocates a full page, leaving room for a guard node. */
+    REQUIRE((MAX_TASKS + 1) * sizeof(*guard) <= PAGE_SIZE);
+    *guard = (heap_node_t){NULL, 42};
+    REQUIRE(heap_insert(scheduler.run_queue, &task, MAX_TASKS) == -1);
+    REQUIRE(!guard->obj && guard->prio == 42);
+    REQUIRE(scheduler.run_queue->size == MAX_TASKS);
     return 1;
 }
 
 static int full_queue_rejection_preserves_if(void) {
     tcb_t candidate = {.c = 1, .t = 4};
-    scheduler.size = MAX_TASKS;
+    REQUIRE(fill_run_queue(&candidate));
     __asm__ volatile ("sti" : : : "memory");
     uint32_t before = interrupt_flags();
     int result = scheduler_create_task(&candidate, candidate.t);
@@ -76,8 +93,8 @@ static int idle_is_excluded_from_admission_bound(void) {
     REQUIRE(start_scheduler());
     tcb_t candidate = {.c = 9, .t = 10, .budget = 9, .state = INITIALIZED};
     REQUIRE(scheduler_create_task(&candidate, candidate.t) == 0);
-    REQUIRE(scheduler.size == 2);
-    REQUIRE(scheduler.run_queue[0].obj == &candidate);
+    REQUIRE(scheduler.run_queue->size == 2);
+    REQUIRE(scheduler.run_queue->buffer[0].obj == &candidate);
     REQUIRE(!(interrupt_flags() & INTERRUPT_ENABLE));
     return 1;
 }
@@ -89,7 +106,7 @@ static int admission_counts_waiting_tasks(void) {
     scheduler.wait_queue[0] = &waiting;
     scheduler.wait_queue_size = 1;
     REQUIRE(scheduler_create_task(&candidate, candidate.t) == -1);
-    REQUIRE(scheduler.size == 1);
+    REQUIRE(scheduler.run_queue->size == 1);
     REQUIRE(scheduler.wait_queue[0] == &waiting);
     return 1;
 }
@@ -98,16 +115,17 @@ static int admission_rejects_zero_period(void) {
     REQUIRE(start_scheduler());
     tcb_t candidate = {.t = 0, .state = INITIALIZED};
     REQUIRE(scheduler_create_task(&candidate, candidate.t) == -1);
-    REQUIRE(scheduler.size == 1);
+    REQUIRE(scheduler.run_queue->size == 1);
     return 1;
 }
 
 static int tick_charges_only_the_running_task(void) {
+    REQUIRE(init_test_queue());
     tcb_t running = {.c = 2, .t = 4, .budget = 2, .state = RUNNING};
     tcb_t ready = {.c = 1, .t = 8, .budget = 1, .state = RUNNABLE};
     REQUIRE(heap_insert(scheduler.run_queue, &running, running.t) == 0);
     REQUIRE(heap_insert(scheduler.run_queue, &ready, ready.t) == 0);
-    scheduler.size = 2;
+
     scheduler.current = &running;
 
     scheduler_handle_tick();
@@ -118,6 +136,7 @@ static int tick_charges_only_the_running_task(void) {
 }
 
 static int waiting_task_wakes_at_its_period_boundary(void) {
+    REQUIRE(init_test_queue());
     tcb_t waiting = {.c = 2, .t = 5, .period_cnt = 3, .state = RUNNABLE};
     scheduler.wait_queue[0] = &waiting;
     scheduler.wait_queue_size = 1;
@@ -126,7 +145,7 @@ static int waiting_task_wakes_at_its_period_boundary(void) {
     REQUIRE(waiting.budget == 0 && scheduler.wait_queue_size == 1);
     scheduler_check_wait_queue();
     REQUIRE(waiting.budget == waiting.c && scheduler.wait_queue_size == 0);
-    REQUIRE(scheduler.size == 1 && scheduler.run_queue[0].obj == &waiting);
+    REQUIRE(scheduler.run_queue->size == 1 && scheduler.run_queue->buffer[0].obj == &waiting);
     REQUIRE(waiting.period_cnt % waiting.t == 0);
     return 1;
 }
@@ -137,6 +156,7 @@ static void resume_test(void *task) {
 }
 
 static int wakeup_does_not_remove_the_wrong_task(void) {
+    REQUIRE(init_test_queue());
     tcb_t running = {.tid = 1, .c = 1, .t = 4, .budget = 1, .state = RUNNING};
     tcb_t waiting = {
         .tid = 2, .c = 1, .t = 2, .period_cnt = 1, .state = RUNNABLE,
@@ -149,7 +169,7 @@ static int wakeup_does_not_remove_the_wrong_task(void) {
 
     REQUIRE(heap_insert(scheduler.run_queue, &running, running.t) == 0);
     scheduler.current = &running;
-    scheduler.size = 1;
+
     /* Preserve the test stack as the running task's stack on preemption. */
     scheduler.has_switched = 1;
     scheduler.wait_queue[0] = &waiting;
@@ -158,7 +178,7 @@ static int wakeup_does_not_remove_the_wrong_task(void) {
     scheduler_handle_tick();
     REQUIRE(running.budget == 0);
     REQUIRE(scheduler.wait_queue_size == 1 && scheduler.wait_queue[0] == &running);
-    REQUIRE(scheduler.size == 1 && scheduler.run_queue[0].obj == &waiting);
+    REQUIRE(scheduler.run_queue->size == 1 && scheduler.run_queue->buffer[0].obj == &waiting);
     REQUIRE(waiting.budget == waiting.c);
     return 1;
 }
@@ -194,10 +214,12 @@ static int failed_admission_releases_tcb(void) {
     thread_args_t rejected = {.c = 2, .t = 1};
     for (unsigned i = 0; i < MAX_TASKS; ++i)
         REQUIRE(thread_create(record_argument, &rejected) == -1);
-
+    printk("Created %u threads, all rejected\n", MAX_TASKS);
     thread_args_t valid = {.c = 1, .t = 4};
     REQUIRE(thread_create(record_argument, &valid) >= 0);
-    REQUIRE(scheduler.size == 2);
+    printk("Created a valid thread after rejection\n");
+    REQUIRE(scheduler.run_queue->size == 2);
+    printk("Run queue size is %u\n", scheduler.run_queue->size);
     return 1;
 }
 
@@ -225,7 +247,7 @@ static int switch_to_worker(uint32_t previous_period) {
     REQUIRE(tid >= 0);
     int index = scheduler_get_idx_by_tid((uint32_t)tid);
     REQUIRE(index >= 0);
-    tcb_t *worker = scheduler.run_queue[index].obj;
+    tcb_t *worker = scheduler.run_queue->buffer[index].obj;
     tcb_t *previous = scheduler.current;
     worker->period_cnt = 0;
     previous->period_cnt = previous_period;
@@ -268,6 +290,25 @@ static void record_running_tid(void *arg) {
     ++trace->count;
 }
 
+static void spawn_faster_worker(void *arg) {
+    thread_args_t fast = {.c = 1, .t = 4, .args = arg};
+    thread_create(record_argument, &fast);
+}
+
+static int exit_after_higher_priority_insert(void) {
+    REQUIRE(start_scheduler());
+    int ran = 0;
+    thread_args_t slow = {.c = 1, .t = 8, .args = &ran};
+    REQUIRE(thread_create(spawn_faster_worker, &slow) >= 0);
+    tcb_t *idle = scheduler.current;
+    idle->period_cnt = 0;
+    scheduler.has_switched = 1;
+    REQUIRE(scheduler_preempt() == 0);
+    REQUIRE(ran && scheduler.current == idle);
+    REQUIRE(scheduler.run_queue->size == 1 && heap_peek(scheduler.run_queue)->obj == idle);
+    return 1;
+}
+
 static int shorter_period_worker_runs_first(void) {
     REQUIRE(start_scheduler());
     worker_trace_t trace = {0};
@@ -287,7 +328,7 @@ static int shorter_period_worker_runs_first(void) {
     REQUIRE(trace.count == TEST_COUNT(trace.tids));
     REQUIRE(trace.tids[0] == (uint32_t)fast_tid);
     REQUIRE(trace.tids[1] == (uint32_t)slow_tid);
-    REQUIRE(scheduler.current == idle && scheduler.size == 1);
+    REQUIRE(scheduler.current == idle && scheduler.run_queue->size == 1);
     REQUIRE(scheduler_get_idx_by_tid((uint32_t)fast_tid) == -1);
     REQUIRE(scheduler_get_idx_by_tid((uint32_t)slow_tid) == -1);
     return 1;
@@ -316,7 +357,7 @@ static int expired_worker_resumes_after_replenishment(void) {
     REQUIRE(tid >= 0);
     int index = scheduler_get_idx_by_tid((uint32_t)tid);
     REQUIRE(index >= 0);
-    tcb_t *worker = scheduler.run_queue[index].obj;
+    tcb_t *worker = scheduler.run_queue->buffer[index].obj;
     tcb_t *idle = scheduler.current;
     worker->period_cnt = 0;
     idle->period_cnt = 0;
@@ -324,7 +365,7 @@ static int expired_worker_resumes_after_replenishment(void) {
 
     REQUIRE(scheduler_preempt() == 0);
     REQUIRE(progress.stage == 1 && worker->budget == 0);
-    REQUIRE(scheduler.current == idle && scheduler.size == 1);
+    REQUIRE(scheduler.current == idle && scheduler.run_queue->size == 1);
     REQUIRE(scheduler.wait_queue_size == 1 && scheduler.wait_queue[0] == worker);
 
     scheduler_handle_tick();
@@ -334,36 +375,40 @@ static int expired_worker_resumes_after_replenishment(void) {
     scheduler_handle_tick();
     REQUIRE(progress.stage == 2 && progress.budget_after_resume == args.c);
     REQUIRE(scheduler.wait_queue_size == 0);
-    REQUIRE(scheduler.current == idle && scheduler.size == 1);
+    REQUIRE(scheduler.current == idle && scheduler.run_queue->size == 1);
     return 1;
 }
 
 static int init_handles_tcb_allocation_failure(void) {
-    fail_next_allocation();
+    fail_allocation(1);
     REQUIRE(thread_init() == -1);
     REQUIRE(tcb_array == NULL && tcb_count == 0);
     return 1;
 }
 
+static int init_handles_heap_allocation_failure(void) {
+    REQUIRE(thread_init() == 0);
+    fail_allocation(2);
+    REQUIRE(scheduler_init() == -1);
+    REQUIRE(!scheduler.run_queue && !scheduler.current && !tcb_count);
+    return 1;
+}
+
 static int init_handles_idle_stack_allocation_failure(void) {
     REQUIRE(thread_init() == 0);
-    fail_next_allocation();
-    /* The current bug writes a synthetic stack just below PAGE_SIZE.
-     * Preserve those low-memory bytes when exercising it during boot. */
-    uint8_t saved[64];
-    void *low_stack = (void *)(PAGE_SIZE - sizeof(saved));
-    memcpy(saved, low_stack, sizeof(saved));
-    int result = scheduler_init();
-    memcpy(low_stack, saved, sizeof(saved));
-    REQUIRE(result == -1);
-    REQUIRE(scheduler.current == NULL);
+    fail_allocation(3);
+    REQUIRE(scheduler_init() == -1);
+    REQUIRE(!scheduler.run_queue && !scheduler.current && !tcb_count);
+    REQUIRE(scheduler_init() == 0);
     return 1;
 }
 
 const kernel_test_case_t scheduler_cases[] = {
     {"idle is selected when no worker is ready", idle_is_selected, 0},
+    {"exit after a higher-priority insertion", exit_after_higher_priority_insert, 0},
+    {"heap allocation failure leaves scheduler empty", init_handles_heap_allocation_failure, 0},
     {"heap removal keeps priorities ordered", heap_removes_in_order, 0},
-    {"a full run queue stays inside its backing array", heap_scan_stays_inside_run_queue, 0},
+    {"a full run queue stays inside its backing array", heap_respects_capacity, 0},
     {"IRQ0 restores the interrupted registers", irq_preserves_registers, 0},
     {"full queue rejection restores interrupt state", full_queue_rejection_preserves_if, 0},
     {"RMS rejection restores interrupt state", rms_rejection_preserves_if, 0},
