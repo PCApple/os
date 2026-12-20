@@ -50,14 +50,20 @@ int scheduler_find_next() {
 // @param t the period of the task
 // @return 0 if schedulable, -1 if not
 int scheduler_test_utilization(uint32_t c, uint32_t t) {
+    if (t == 0 || c == 0 || c > t){
+        return -1;
+    }
     double utilization = (double)c / (double)t;
-
+    int valid_threads = 0;
     for (int i = 0; i < scheduler.size; i++) {
         heap_node_t *node = &scheduler.run_queue[i];
         tcb_t *tcb = (tcb_t *)node->obj;
-        if (!tcb->is_idle) utilization += (double)tcb->c / (double)tcb->t;
+        if (!tcb->is_idle){
+            utilization += (double)tcb->c / (double)tcb->t;
+            valid_threads++;
+        }
     }
-    int idx = scheduler.size;
+    int idx = valid_threads;
     if ( idx > MAX_TASKS-1) {
         idx = MAX_TASKS-1;
     }
