@@ -16,7 +16,7 @@ SCHEDULER_OBJECTS := $(SCHEDULER_KERNEL) $(SCHEDULER_BUILD)/kernel/tests/schedul
 	$(SCHEDULER_BUILD)/kernel/tests/scheduler_cases.o
 
 LIVE_KERNEL := $(SCHEDULER_KERNEL) $(addprefix $(SCHEDULER_BUILD)/kernel/, \
-	pit.o int.o gdt.o asm/lgdt.o mem.o)
+	pit.o int.o gdt.o asm/lgdt.o mem.o tests/keyboard_stub.o)
 RMS_OBJECTS := $(LIVE_KERNEL) $(SCHEDULER_BUILD)/kernel/print.o $(SCHEDULER_BUILD)/kernel/tests/rms.o
 PIT_OBJECTS := $(LIVE_KERNEL) $(SCHEDULER_BUILD)/kernel/tests/pit_scheduler.o
 

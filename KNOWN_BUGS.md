@@ -57,6 +57,47 @@ it during context switches under deep calls and PIT preemption.
 
 ## Resolved
 
+### BLD-002 — Live scheduler tests failed to link after keyboard integration
+
+[The test build](tests/Makefile) links a [test-only keyboard handler](src/tests/keyboard_stub.c)
+that traps if IRQ1 arrives. These suites unmask only IRQ0.
+Verified with `make -B -C tests pit threads stress`. All three linked and
+ran in QEMU. PIT passed 4/4, RMS passed 3/3, and stress passed 20/22
+with the existing SCH-001 and SCH-002 failures.
+
+### KBD-002 — Releases and empty reads had no defined return value
+
+[`get_char()`](src/keyboard_driver.c) now returns zero for releases and
+empty reads, and the handler skips zero. The per-interrupt debug print
+is disabled. QEMU key taps A, B and C produced exactly `abc` without
+extra characters. The empty-read path was verified by inspection.
+
+### KBD-001 — Keyboard debug output treated key presses as raw text
+
+The driver now translates presses through `kbd_US`. QEMU confirmed that
+pressing A prints `a`. Release handling is tracked in KBD-002.
+
+### IRQ-003 — Keyboard interrupts could not reach the handler
+
+[IDT setup](src/int.c) now installs vector 33 before IRQ1 is unmasked,
+resolving the reported general protection fault (error 266). QEMU
+delivered all six press and release events for A, B and C.
+
+### BLD-001 — Keyboard handler missing from kernel link
+
+[sources.mk](src/sources.mk) now includes the driver. Verified with
+`make -B -C src casos`.
+
+### IRQ-001 — Timer interrupts fell through to the unhandled IRQ branch
+
+Verified by inspection that [irq_handler](src/int.c) now uses mutually
+exclusive branches for vectors 32 and 33.
+
+### IRQ-002 — Keyboard interrupts lacked PIC acknowledgement
+
+Verified by inspection that [irq_handler](src/int.c) now sends
+`pic_send_eoi(1)` after the keyboard handler. Repeated interrupts verified in QEMU with IRQ-003.
+
 Recheck SCH-005 through SCH-007 with `make -C tests stress CASES="x87 alignment reap"`.
 
 ### SCH-003 — Idle could starve a worker with a very long period

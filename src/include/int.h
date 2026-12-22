@@ -5,6 +5,8 @@
 #include "io.h"
 #include "scheduler.h"
 #include "pic.h"
+#include "keyboard_driver.h"
+#include "strings.h"
 
 
 #define PRESENT_BIT 0x80

@@ -1,5 +1,5 @@
 #include "scheduler_fixture.h"
-#include "../include/idt.h"
+#include "../include/int.h"
 #ifdef SCHEDULER_STANDALONE
 #include <stdarg.h>
 #include "../include/strings.h"

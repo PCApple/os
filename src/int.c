@@ -1,5 +1,5 @@
-#include "include/idt.h"
-#include "include/strings.h"
+#include "include/int.h"
+
 
 extern void* int_table[]; // Defined in asm/int_table.S
 static int cnt = 0;
@@ -34,7 +34,7 @@ void idt_init() {
     idtr.limit = sizeof(idt_entry_t) * MAX_DESCRIPTORS - 1;
     idtr.base = (uint32_t)&idt;
     for (int i = 0; i < 256; i++) {
-        if (i < 33) { // First 32 exceptions including irq0 hopefully
+        if (i < 34) { // First 32 exceptions including irq0 and irq1 hopefully
             set_idt_entry(i, int_table[i], INT_GATE_ATTR);
         }
         else {
@@ -47,6 +47,11 @@ void idt_init() {
 void irq_handler(uint8_t int_num) {
     if (int_num == 32) {
         scheduler_handle_tick();
+    }
+    else if (int_num == 33){
+        //printk("Keyboard interrupt received\n");
+        keyboard_handler();
+        pic_send_eoi(1);
     }
     else {
         terminal_writestring("Unhandled IRQ: ");

@@ -8,6 +8,7 @@ C_SOURCES := \
     print.c \
     strings.c \
     int.c \
+    keyboard_driver.c \
     pic.c \
     pit.c \
     thread.c \

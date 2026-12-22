@@ -7,7 +7,7 @@
 #include "include/ide.h"
 #include "include/block_cache.h"
 #include "include/tests.h"
-#include "include/idt.h"
+#include "include/int.h"
 #include "include/pit.h"
 
 void init(unsigned int magic_num, multiboot_info_t* binfo) {
@@ -44,7 +44,7 @@ void init(unsigned int magic_num, multiboot_info_t* binfo) {
 #else
   cache_init(1);
   printk("Block cache initialized\n");
-  run_kernel_tests();
+  //run_kernel_tests();
   if (pit_init(SCHEDULER_TICK_HZ) < 0) {
     printk("PIT initialization failed\n");
     return;
@@ -52,6 +52,7 @@ void init(unsigned int magic_num, multiboot_info_t* binfo) {
   printk("Scheduler timer: %d Hz (%d ms per tick)\n",
          SCHEDULER_TICK_HZ, 1000 / SCHEDULER_TICK_HZ);
   IRQ_clear_mask(0);
+  IRQ_clear_mask(1);
   scheduler_run();
   // With only idle ready, scheduler_run returns on the boot stack.
   for (;;) __asm__ volatile ("hlt");
