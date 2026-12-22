@@ -1,5 +1,5 @@
-#ifndef __INT_H__
-#define __INT_H__
+#ifndef __IDT_H__
+#define __IDT_H__
 #include <stdint.h>
 #include "print.h"
 #include "io.h"

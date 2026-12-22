@@ -1,4 +1,5 @@
 #include "include/mem.h"
+#include "include/utils.h"
 
 extern char __kernel_start[];
 extern char __kernel_end[];
@@ -154,6 +155,7 @@ int mem_init(multiboot_info_t*mmap) {
 // @return: address of page allocated
 
 void* mem_kalloc(size_t size) {
+    uint32_t flags = irq_save();
     uint32_t pages_needed = ceiling(size + sizeof(alloc_header_t),PAGE_SIZE);
     uint32_t consecutive_free = 0;
     uint32_t start_page_index = 0; // on bitmap
@@ -175,18 +177,21 @@ void* mem_kalloc(size_t size) {
                 void* addr = bit_and_byte_to_addr(start_page_index % 8, start_page_index / 8);
                 alloc_header_t* header = (alloc_header_t*)addr;
                 header->pages_allocated = pages_needed;
+                irq_restore(flags);
                 return (void*)((uint8_t*)addr + sizeof(alloc_header_t));
             }
         } else {
             consecutive_free = 0;
         }
     }
+    irq_restore(flags);
     return NULL;
 }
 
 // Frees a memory page
 // @param addr address of the page to free
 int mem_kfree(void* addr) {
+    uint32_t flags = irq_save();
     // get bit and byte index
     alloc_header_t* header = (alloc_header_t*)((uint8_t*)addr - sizeof(alloc_header_t));
     uint32_t pages_allocated = header->pages_allocated;
@@ -197,9 +202,11 @@ int mem_kfree(void* addr) {
         if (pool_bitmap[byte_index] & (1 << bit_index)) { // page is used
             pool_bitmap[byte_index] &= ~(1 << bit_index); // mark it as free
         } else {
+            irq_restore(flags);
             return -1; // page was already free
         }
     }
+    irq_restore(flags);
     return 0;
 }
 

@@ -1,13 +1,16 @@
 #ifndef __THREAD_H__
 #define __THREAD_H__
 #include <stdint.h>
-#include "scheduler.h"
-#include "mem.h"
+#include "tcb.h"
+
 typedef struct thread_args {
     uint32_t c;
     uint32_t t;
     void* args;
 } thread_args_t;
+
+extern tcb_t *tcb_array;
+extern uint32_t tcb_count;
 
 // thread management
 int thread_init();

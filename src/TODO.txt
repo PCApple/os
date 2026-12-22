@@ -11,6 +11,7 @@ disk permanence
 Near term goals:
 move in mem disk to dunamic allocation
 Bug fix scheduler
+    Deferred - period counter overflow (see SCH-001 in ../KNOWN_BUGS.md)
     weird skip of time, maybe have a dynamic timer
 sleep(ms)
 

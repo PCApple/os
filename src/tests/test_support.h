@@ -15,10 +15,19 @@ typedef struct {
     int required;  /* Skip the remaining cases if this prerequisite fails. */
 } kernel_test_case_t;
 
-void test_block_cache(void);
-void test_fs(void);
+enum { TEST_SKIPPED = -1 };
+typedef struct {
+    const char *name;
+    unsigned total, passed, failed, restore_errors;
+    int aborted;
+} suite_result_t;
 
-unsigned run_kernel_cases(const kernel_test_case_t *cases, unsigned count,
+void test_block_cache(suite_result_t *result);
+void test_fs(suite_result_t *result);
+unsigned test_scheduler(suite_result_t *result);
+void print_test_progress(const suite_result_t *results, unsigned count);
+
+unsigned run_kernel_cases(suite_result_t *result, const kernel_test_case_t *cases,
                           int (*prepare)(void));
 
 int test_drain_cache(uint32_t start);

@@ -130,7 +130,7 @@ static int kernel_fs_create_duplicate(void) {
 static int fs_test_create_growth(uint32_t files, uint32_t extra_blocks) {
     if (expected_sb.free_inodes < files || expected_sb.free_blocks < extra_blocks) {
         printk("fs_create growth SKIPPED: disk has too few inodes or data blocks.\n");
-        return 1;
+        return TEST_SKIPPED;
     }
     REQUIRE(fs_format(FS_TEST_DRIVE) == 0);
     char path[MAX_FILENAME_LEN + 2];
@@ -165,7 +165,7 @@ static int kernel_fs_create_exhaustion(void) {
     uint32_t files = ENTRIES_PER_DIR_BLOCK - 2;
     if (expected_sb.free_inodes <= files) {
         printk("fs_create exhaustion SKIPPED: disk has too few inodes.\n");
-        return 1;
+        return TEST_SKIPPED;
     }
     REQUIRE(fs_test_create_growth(files, 0));
     cache_block_t *block = cache_get(0);
@@ -298,7 +298,7 @@ static int kernel_fs_format_invalid(void) {
 /* Like test_block_cache, verify through direct disk reads and always restore.
  * fs_init has no reset API: run this suite once, then reboot before mounting.
  */
-void test_fs(void) {
+void test_fs(suite_result_t *result) {
     static const kernel_test_case_t cases[] = {
         {"fs_init failure, retry and automatic format", kernel_fs_init, .required = 1},
         {"fs_init repeated calls preserve contents", kernel_fs_init_repeat},
@@ -311,6 +311,7 @@ void test_fs(void) {
         {"fs_create grows into single indirection", kernel_fs_create_indirect_growth},
         {"fs_create handles inode/block exhaustion and retry", kernel_fs_create_exhaustion},
     };
+    *result = (suite_result_t){.name = "Filesystem", .total = TEST_COUNT(cases)};
     disk_info_t info;
     if (disk_get_info(FS_TEST_DRIVE, &info) != DISK_OK || !info.writable ||
         info.sector_size != BLOCK_SIZE || info.sector_count < 2 * CACHE_SIZE) {
@@ -347,22 +348,25 @@ void test_fs(void) {
         return;
     }
     if (!test_drain_cache(0)) {
+        result->aborted = 1;
         printk("Filesystem tests ABORTED: cache cleanup failed.\n");
         mem_kfree(backup);
         return;
     }
     if (!test_backup_sectors(FS_TEST_DRIVE, 0, fs_backup_blocks, backup)) {
+        result->aborted = 1;
         printk("Filesystem tests ABORTED: backup read failed.\n");
         mem_kfree(backup);
         return;
     }
 
-    unsigned failed = run_kernel_cases(cases, TEST_COUNT(cases), NULL);
+    unsigned failed = run_kernel_cases(result, cases, NULL);
 
     /* Clear cached test data before restoring the original disk contents. */
     unsigned restore_failed = !test_drain_cache(0);
     restore_failed += test_restore_sectors(FS_TEST_DRIVE, 0, fs_backup_blocks, backup);
     if (disk_flush(FS_TEST_DRIVE) != DISK_OK) ++restore_failed;
     mem_kfree(backup);
+    result->restore_errors = restore_failed;
     printk("Filesystem tests: %d failed; restore errors: %d\n", failed, restore_failed);
 }

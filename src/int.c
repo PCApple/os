@@ -1,7 +1,7 @@
-#include "include/int.h"
+#include "include/idt.h"
 #include "include/strings.h"
 
-extern void* int_table[]; // defined in int_handler.S i hope
+extern void* int_table[]; // Defined in asm/int_table.S
 static int cnt = 0;
 
 void exception_handler(uint8_t int_num, uint32_t error_code) {

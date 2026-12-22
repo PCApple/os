@@ -3,16 +3,9 @@
 #include <stdint.h>
 #include "tcb.h"
 #include "heap.h"
-#include "io.h"
-#include "mem.h"
-#include "pic.h"
-#include "print.h"
-#include "utils.h"
-
 
 #define IDLE_PRIO 0xFFFFFFFE
 #define ZOMBIE_PRIO 0xFFFFFFFF
-#define MAX_TASKS 64 // why not
 #define USER_CS 0x1B
 
 
@@ -31,13 +24,12 @@ typedef struct cxt {
 typedef struct scheduler {
     uint8_t has_switched;
     uint32_t next_id;
-    heap_node_t run_queue[MAX_TASKS]; // void* = tcb_t*
+    heap_t* run_queue;
     tcb_t* wait_queue[MAX_TASKS];
     tcb_t* zombie_queue[MAX_TASKS];
     uint32_t wait_queue_size;
     uint32_t zombie_queue_size;
     tcb_t *current;
-    uint32_t size;
 } scheduler_t;
 
 static const double rms_utilization_table[] = {
@@ -108,12 +100,6 @@ static const double rms_utilization_table[] = {
 };
 
 extern scheduler_t scheduler;
-extern tcb_t * tcb_array;
-extern uint32_t tcb_count;
-
-// thread management
-int thread_init();
-tcb_t* thread_get_new_tcb();
 
 
 // basic stuff

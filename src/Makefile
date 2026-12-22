@@ -13,7 +13,10 @@ all: $(PROGS)
 casos: $(PROGS)
 
 $(PROGS): $(OBJS) Makefile sources.mk casos.ld
-	$(LD) -m elf_i386 -T casos.ld -o $@ $(OBJS)
+	$(LD) -m elf_i386 -T casos.ld --wrap=mem_kalloc --wrap=mem_kfree --wrap=irq_handler -o $@ $(OBJS)
+
+scheduler.o: CFLAGS += -fstack-protector-strong -mstack-protector-guard=global
+scheduler.o: Makefile
 
 # Share the build's source list; preserve directories to avoid name collisions.
 disassemble: $(PROGS)
@@ -42,3 +45,13 @@ clean:
 .PHONY: all casos install clean disassemble test
 test:
 	$(MAKE) -C ../tests test
+
+# Separate entry point for the live, destructive filesystem test on scratch disks.
+THREAD_OBJS = $(filter-out init.o,$(OBJS)) tests/thread_init.o tests/thread_fs.o
+tests/thread_init.o: init.c Makefile
+	$(CC) $(CFLAGS) $(CPPFLAGS) -DTHREAD_FS_TEST -c $< -o $@
+
+tests/thread_fs.elf: $(THREAD_OBJS) Makefile sources.mk casos.ld
+	$(LD) -m elf_i386 -T casos.ld --wrap=mem_kalloc --wrap=mem_kfree --wrap=irq_handler -o $@ $(THREAD_OBJS)
+
+-include tests/thread_init.d tests/thread_fs.d

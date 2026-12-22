@@ -32,5 +32,6 @@ int host_run_groups(const host_test_group_t *groups, unsigned count,
         }
     }
     printf("%u tests: %u passed, %u failed\n", total, total - failed, failed);
+    printf("%u/%u complete\n", total - failed, total);
     return failed ? 1 : 0;
 }

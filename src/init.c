@@ -7,6 +7,8 @@
 #include "include/ide.h"
 #include "include/block_cache.h"
 #include "include/tests.h"
+#include "include/idt.h"
+#include "include/pit.h"
 
 void init(unsigned int magic_num, multiboot_info_t* binfo) {
   multiboot_info_t* mmap = binfo;
@@ -26,66 +28,32 @@ void init(unsigned int magic_num, multiboot_info_t* binfo) {
   printk("Memory initialization succeeded: total pages = %d\n", mem_ret);
   ide_initialize(0x1F0, 0x3F6, 0x170, 0x376, 0x0);
   printk("IDE initialized\n");
-  //PIC_init();
-  //printk("PIC initialized\n");
-  //idt_init();
+  PIC_init();
+  PIC_disable();  // Keep hardware IRQs masked until the scheduler is ready.
+  printk("PIC initialized\n");
+  idt_init();
   //printk("IDT initialized\n");
   
 
-  // Filesystem startup is temporarily disabled while the kernel is repaired.
-  printk("Filesystem disabled\n");
-  thread_init();
-  printk("Thread system initialized\n");
-  scheduler_init();
-  printk("Scheduler initialized\n");
+  if (thread_init() < 0 || scheduler_init() < 0) {
+    printk("Scheduler initialization failed\n");
+    return;
+  }
+#ifdef THREAD_FS_TEST
+  run_thread_fs_test();
+#else
   cache_init(1);
   printk("Block cache initialized\n");
   run_kernel_tests();
-
-  
-  // thread_args_t* args = (thread_args_t*)mem_alloc(0);
-  // test_args_t *targs = (test_args_t *)mem_alloc(0);
-  //ide_initialize(0, 0,0,0,0x0);
-  //int exit_code = 0;
-  //--------------------TESTS 1-4--------------------//
-  // args[0].c = 4;
-  // args[0].t = 20;
-  // args[0].args = &targs[0];
-  // exit_code = thread_create((void*)(test_big_fs), &args[0]);
-  // if (exit_code < 0) {
-  //   printk("Thread (0) creation failed\n");
-  //   return;
-  // }
-  //--------------------TEST 5--------------------//
-  // args[0].c = 5;
-  // args[0].t = 20;
-  // args[0].args = &targs[0];
-  // exit_code = thread_create((void*)(test_multi_fs), &args[0]);
-  // if (exit_code < 0) {
-  //   printk("Thread (0) creation failed\n");
-  //   return;  targs[1].secs = 0;
-  // }
-  // args[1].c = 6;
-  // args[1].t = 20;
-  // args[1].args = &targs[1];
-  // exit_code = thread_create((void*)(test_multi_fs), &args[1]);
-  // if (exit_code < 0) {
-  //   printk("Thread (1) creation failed\n");
-  //   return;
-  // }
-  //--------------------END TESTS--------------------//
-  //pit_init(20); // Initialize PIT with 20Hz 
-  // printk("PIT initialized\n");
-  //IRQ_clear_mask(0);
-  //terminal_initialize();
-  //printk("Starting scheduler...\n");
-  //__asm__ volatile("sti");
-  //scheduler_run();
-
-
-  
-  
-  //double div0 = 4/0;
-
-  while (1){}
+  if (pit_init(SCHEDULER_TICK_HZ) < 0) {
+    printk("PIT initialization failed\n");
+    return;
+  }
+  printk("Scheduler timer: %d Hz (%d ms per tick)\n",
+         SCHEDULER_TICK_HZ, 1000 / SCHEDULER_TICK_HZ);
+  IRQ_clear_mask(0);
+  scheduler_run();
+  // With only idle ready, scheduler_run returns on the boot stack.
+  for (;;) __asm__ volatile ("hlt");
+#endif
 }

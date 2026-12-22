@@ -44,35 +44,37 @@ void terminal_putentryat(char c, uint8_t color, size_t x, size_t y)
   terminal_buffer[index] = make_vgaentry(c, color);
 }
  
+static void terminal_next_row(void)
+{
+  terminal_column = 0;
+  if (++terminal_row < VGA_HEIGHT)
+    return;
+
+  size_t last_row = (VGA_HEIGHT - 1) * VGA_WIDTH;
+  for (size_t i = 0; i < last_row; ++i)
+    terminal_buffer[i] = terminal_buffer[i + VGA_WIDTH];
+  for (size_t x = 0; x < VGA_WIDTH; ++x)
+    terminal_buffer[last_row + x] = make_vgaentry(' ', terminal_color);
+  terminal_row = VGA_HEIGHT - 1;
+}
+
 void terminal_putchar(char c)
 {
+  if (c == '\n') {
+    terminal_next_row();
+    return;
+  }
   terminal_putentryat(c, terminal_color, terminal_column, terminal_row);
-  if ( ++terminal_column == VGA_WIDTH )
-    {
-      terminal_column = 0;
-      if ( ++terminal_row == VGA_HEIGHT )
-	{
-	  terminal_row = 0;
-	}
-    }
+  if (++terminal_column == VGA_WIDTH)
+    terminal_next_row();
 }
 
 void terminal_writestring(const char* data)
 {
-  int is_newline = 0;
-  int len = strlen(data);
-  char last_char = data[len - 1];
-  if (last_char == '\n') {
-    is_newline = 1;
-    len--;
-  }
-  for ( size_t i = 0; i < len; i++ )
-    terminal_putchar(data[i]);
-  if (is_newline) {
-    terminal_row++;
-    terminal_column = 0;
-  }
+  while (*data)
+    terminal_putchar(*data++);
 }
+
 void terminal_clear()
 {
   for (size_t y = 0; y < VGA_HEIGHT; y++)
