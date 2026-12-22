@@ -6,6 +6,7 @@ C_SOURCES := \
     mutex.c \
     semaphore.c \
     print.c \
+    circular_queue.c \
     strings.c \
     int.c \
     keyboard_driver.c \

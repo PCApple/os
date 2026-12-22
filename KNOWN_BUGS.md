@@ -55,6 +55,31 @@ detects a problem.
 **Suggested check** — Add a canary at the low end of the stack and check
 it during context switches under deep calls and PIT preemption.
 
+## Keyboard
+
+### BLD-003 — Kernel link omits the circular queue
+
+Reproduced with `make -B -C src casos`. [sources.mk](src/sources.mk)
+omits `circular_queue.c`, leaving three queue functions undefined.
+
+### KBD-003 — Boot leaves the keyboard queue uninitialized
+
+Confirmed by inspection. [Boot](src/init.c) unmasks IRQ1 without calling
+`keyboard_init()`. The zero-capacity queue rejects every press. The driver
+also discards the allocation result. Check initialization before enabling IRQ1.
+
+### KBD-004 — Reading a key can overwrite three adjacent bytes
+
+Confirmed by inspection. [keyboard_read_key](src/keyboard_driver.c) casts
+a character pointer to a 32-bit pointer. A successful dequeue writes four
+bytes. Dequeue into a local 32-bit value and copy one byte to the caller.
+
+### KBD-005 — IRQ1 can interrupt a queue size update
+
+Identified by inspection. [Enqueue and dequeue](src/circular_queue.c)
+both modify the shared count. An interrupted decrement can lose an
+increment. Protect the consumer's dequeue on this single-core kernel.
+
 ## Resolved
 
 ### BLD-002 — Live scheduler tests failed to link after keyboard integration
