@@ -19,6 +19,10 @@ For individual steps, use `make -C src casos` or `make -C src disassemble`.
 
 ## Tests
 
+After boot tests, the kernel starts the scheduler with IRQ0 at 100 Hz
+(10 ms per tick). The kernel and live RMS and PIT tests share
+`SCHEDULER_TICK_HZ` in `src/include/pit.h`.
+
 The kernel runs block-cache, filesystem, and scheduler tests on boot. Their
 cases live under `src/tests/`, with a shared runner in `src/tests.c`. Use a
 disposable writable ATA drive 1 for the disk-backed tests in QEMU.
@@ -31,6 +35,50 @@ The fixture masks hardware interrupts so cases can drive ticks deterministically
 and enter the real IRQ0 assembly stub with a software interrupt. The target
 prints each result and exits nonzero on a failed case, guest crash, or timeout.
 The regressions for existing scheduler bugs fail until those bugs are fixed.
+
+Run `make -C tests pit` for a separate diskless QEMU boot with a 100 Hz PIT.
+Only IRQ0 is unmasked. Two CPU-bound workers enter through `scheduler_run()`
+and exercise budget expiration, higher-priority wakeup, and resumption after
+exit. A final hardware tick checks register preservation. The guest uses the
+kernel allocator and interrupt handler. The runner times out after 15 seconds
+if timer delivery or scheduling stalls.
+
+Run `make -C tests stress` for the live scheduler stress suite, or select cases
+with `make -C tests stress CASES="nonharmonic random3 switches"`. Each case
+boots a fresh diskless QEMU guest with a 1,000 Hz PIT. QEMU instruction
+counting accelerates guest time. The emulated PIT delivers IRQ0 through the
+kernel IDT and interrupt handler. Each guest has a 60-second host timeout.
+The runner continues after failures and returns nonzero if any case fails.
+
+The observer in `src/tests/scheduler_stress.c` checks the heap, budgets,
+queue membership, idle task and running state on each IRQ. Its switch count
+tracks changes in TID between samples. A child can run and exit between
+samples, so the lifecycle tests count child runs separately.
+
+| Cases | What they check |
+| --- | --- |
+| `nonharmonic`, `ties`, `random1` through `random8` | Compare actual worker progress and remaining budgets against a linear RMS model. The first interrupt sets release zero. Periods 5, 7 and 11 run for two full cycles of 385 ticks. Equal priorities can run in either order. Each seeded case runs six workers for 1,024 intervals. |
+| `unit`, `full`, `idle` | A worker with 1/1 or 7/7 utilization runs every interval. With no workers, only idle runs. |
+| `switches` | Observe 100,000 TID changes while checking nested stack locals, general-purpose registers and EFLAGS across IRQs. The assembly probe waits with HLT until an interrupt arrives. |
+| `lifecycle`, `capacity`, `reject` | Run 10,000 immediate exits, fill all available slots eight times, and reject 256 invalid or overloaded admissions. Compare page allocation and TCB counts after cleanup. |
+| `exit`, `reap` | Check a high-priority exit while a lower-priority task waits. Separately, expect the final zombie to be reclaimed within 100 ticks without explicit cleanup. |
+| `rollover` | Seed a period-five worker just before 32-bit wrap and check that rollover does not grant an early release. |
+| `alignment`, `x87` | Probe 16-byte alignment at the worker call site and test whether two workers retain independent x87 rounding modes. These are explicit ABI and floating-point support checks. |
+
+Run `./run.sh threads` to watch a diskless RMS scheduling test in QEMU, or
+`make -C tests threads` to run it headlessly. Three CPU-bound workers are
+created in order C, B, A. Their budgets and periods are 4/16, 2/8 and 1/4
+ticks. The first PIT interrupt establishes release zero. At 100 Hz (10 ms per tick) the test
+checks each completed interval against `ABBCACCCABB.A...` for three cycles.
+A dot is idle. A preempts C at tick 4, and C resumes at tick 5.
+
+Run `./run.sh thread-fs` to watch two filesystem workers in QEMU, or
+`make -C tests thread-fs` to run the same test headlessly. Both commands build
+a separate kernel and create temporary disks. The normal images are untouched.
+With the PIT at 20 Hz, the odd and even workers get 5 and 6 ticks per 20-tick
+period. Each creates 300 files. The test checks that both workers made progress
+before either finished and verifies the directory contains all 600 names.
+The interactive window stays open on the result until you close QEMU.
 
 Run `make -C src test` for the filesystem lookup tests (host GCC on Linux,
 no disk images or QEMU required). They exercise the real `fs.c` and `strings.c`

@@ -44,12 +44,16 @@ int thread_create(void *func, thread_args_t *args) {
   } 
   uint32_t c = args->c;
   uint32_t t = args->t;
+  if (t >= IDLE_PRIO || c > t || c == 0 || t == 0){
+    irq_restore(flags);
+    return -1;
+  }
   void* frame = mem_kalloc(PAGE_PAYLOAD_SIZE);
   if (frame == NULL){
     irq_restore(flags);
     return -1;
   }/* allocation failed */
-  void* new_stack = (void*)((char*)frame + PAGE_PAYLOAD_SIZE); /* allocate stack for new thread */
+  
   tcb_t* new_tcb = thread_get_new_tcb();
   if (!new_tcb){
     
@@ -67,7 +71,6 @@ int thread_create(void *func, thread_args_t *args) {
   }
   new_tcb->state = INITIALIZED;
   new_tcb->eip = (void*) func;
-  new_tcb->esp = (void*) new_stack;
   new_tcb->frame = frame;
   new_tcb->is_idle = 0;
   new_tcb->c = c;
@@ -75,6 +78,8 @@ int thread_create(void *func, thread_args_t *args) {
   new_tcb->period_cnt = -1;
   new_tcb->t = t;
   new_tcb->args = args->args;
+  new_tcb->fpu_state = (uint8_t*)frame + THREAD_STACK_SIZE;
+  new_tcb->esp = new_tcb->fpu_state;
   int revalue = scheduler_create_task(new_tcb, t);
   if (revalue < 0) {
     mem_kfree(frame);

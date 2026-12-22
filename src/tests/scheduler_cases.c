@@ -11,9 +11,24 @@ static int start_scheduler(void) {
 static int idle_is_selected(void) {
     REQUIRE(start_scheduler());
     REQUIRE(scheduler.run_queue->size == 1);
-    REQUIRE(scheduler.current && scheduler.current->is_idle);
+    REQUIRE(!scheduler.current && !scheduler.has_switched);
+    tcb_t *idle = heap_peek(scheduler.run_queue)->obj;
+    REQUIRE(idle && idle->is_idle && idle->state == RUNNABLE);
     REQUIRE(scheduler_find_next() == 0);
-    REQUIRE(scheduler.run_queue->buffer[0].obj == scheduler.current);
+    REQUIRE(scheduler.run_queue->buffer[0].obj == idle);
+    return 1;
+}
+
+/* Borrow the runner's stack as idle so a worker can switch back to the test. */
+static int start_with_idle_context(void) {
+    REQUIRE(start_scheduler());
+    REQUIRE(scheduler.run_queue->size == 1);
+    tcb_t *idle = heap_peek(scheduler.run_queue)->obj;
+    REQUIRE(idle && idle->is_idle && idle->fpu_state);
+    REQUIRE(((uintptr_t)idle->fpu_state & 15) == 0);
+    idle->state = RUNNING;
+    scheduler.current = idle;
+    scheduler.has_switched = 1;
     return 1;
 }
 
@@ -162,9 +177,13 @@ static int wakeup_does_not_remove_the_wrong_task(void) {
         .tid = 2, .c = 1, .t = 2, .period_cnt = 1, .state = RUNNABLE,
         .eip = resume_test, .args = &running,
     };
-    waiting.frame = mem_kalloc(PAGE_SIZE);
+    waiting.frame = mem_kalloc(PAGE_PAYLOAD_SIZE);
     REQUIRE(waiting.frame);
-    waiting.esp = (uint8_t *)waiting.frame + PAGE_SIZE;
+    waiting.fpu_state = (uint8_t *)waiting.frame + THREAD_STACK_SIZE;
+    waiting.esp = waiting.fpu_state;
+    running.frame = mem_kalloc(PAGE_PAYLOAD_SIZE);
+    REQUIRE(running.frame);
+    running.fpu_state = (uint8_t *)running.frame + THREAD_STACK_SIZE;
     scheduler_init_stack(&waiting);
 
     REQUIRE(heap_insert(scheduler.run_queue, &running, running.t) == 0);
@@ -187,7 +206,7 @@ static int cleanup_reuses_exited_tcb(void) {
     REQUIRE(thread_init() == 0);
     tcb_t *first = thread_get_new_tcb();
     REQUIRE(first);
-    first->frame = mem_kalloc(PAGE_SIZE);
+    first->frame = mem_kalloc(PAGE_PAYLOAD_SIZE);
     REQUIRE(first->frame);
     first->state = ZOMBIE;
     for (unsigned i = 1; i < MAX_TASKS; ++i) {
@@ -240,7 +259,7 @@ void __stack_chk_fail(void) {
 }
 
 static int switch_to_worker(uint32_t previous_period) {
-    REQUIRE(start_scheduler());
+    REQUIRE(start_with_idle_context());
     int ran = 0;
     thread_args_t args = {.c = 1, .t = 4, .args = &ran};
     int tid = thread_create(record_argument, &args);
@@ -251,7 +270,6 @@ static int switch_to_worker(uint32_t previous_period) {
     tcb_t *previous = scheduler.current;
     worker->period_cnt = 0;
     previous->period_cnt = previous_period;
-    scheduler.has_switched = 1;
 
     if (__builtin_setjmp(switch_checkpoint)) {
         checking_switch = 0;
@@ -296,13 +314,12 @@ static void spawn_faster_worker(void *arg) {
 }
 
 static int exit_after_higher_priority_insert(void) {
-    REQUIRE(start_scheduler());
+    REQUIRE(start_with_idle_context());
     int ran = 0;
     thread_args_t slow = {.c = 1, .t = 8, .args = &ran};
     REQUIRE(thread_create(spawn_faster_worker, &slow) >= 0);
     tcb_t *idle = scheduler.current;
     idle->period_cnt = 0;
-    scheduler.has_switched = 1;
     REQUIRE(scheduler_preempt() == 0);
     REQUIRE(ran && scheduler.current == idle);
     REQUIRE(scheduler.run_queue->size == 1 && heap_peek(scheduler.run_queue)->obj == idle);
@@ -310,7 +327,7 @@ static int exit_after_higher_priority_insert(void) {
 }
 
 static int shorter_period_worker_runs_first(void) {
-    REQUIRE(start_scheduler());
+    REQUIRE(start_with_idle_context());
     worker_trace_t trace = {0};
     thread_args_t slow = {.c = 1, .t = 8, .args = &trace};
     thread_args_t fast = {.c = 1, .t = 4, .args = &trace};
@@ -321,8 +338,6 @@ static int shorter_period_worker_runs_first(void) {
 
     tcb_t *idle = scheduler.current;
     idle->period_cnt = 0;
-    /* Use the boot test stack as the idle task's saved context. */
-    scheduler.has_switched = 1;
     REQUIRE(scheduler_preempt() == 0);
 
     REQUIRE(trace.count == TEST_COUNT(trace.tids));
@@ -350,7 +365,7 @@ static void run_until_budget_expires(void *arg) {
 }
 
 static int expired_worker_resumes_after_replenishment(void) {
-    REQUIRE(start_scheduler());
+    REQUIRE(start_with_idle_context());
     periodic_worker_t progress = {0};
     thread_args_t args = {.c = 1, .t = 3, .args = &progress};
     int tid = thread_create(run_until_budget_expires, &args);
@@ -361,7 +376,6 @@ static int expired_worker_resumes_after_replenishment(void) {
     tcb_t *idle = scheduler.current;
     worker->period_cnt = 0;
     idle->period_cnt = 0;
-    scheduler.has_switched = 1;
 
     REQUIRE(scheduler_preempt() == 0);
     REQUIRE(progress.stage == 1 && worker->budget == 0);

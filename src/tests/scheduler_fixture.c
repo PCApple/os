@@ -29,11 +29,11 @@ void *__wrap_mem_kalloc(size_t size) {
         allocation_fails = 0;
         return NULL;
     }
-    if (size > PAGE_SIZE) return NULL;
+    if (size > PAGE_PAYLOAD_SIZE) return NULL;
     for (unsigned i = 0; i < TEST_COUNT(pages); ++i) {
         if (page_used[i]) continue;
         page_used[i] = 1;
-        return pages[i];
+        return pages[i] + sizeof(alloc_header_t);
     }
     return NULL;
 }
@@ -43,7 +43,7 @@ int __wrap_mem_kfree(void *address) {
     if (!fixture_active) return __real_mem_kfree(address);
 #endif
     for (unsigned i = 0; i < TEST_COUNT(pages); ++i) {
-        if (address != pages[i] || !page_used[i]) continue;
+        if (address != pages[i] + sizeof(alloc_header_t) || !page_used[i]) continue;
         page_used[i] = 0;
         return 0;
     }

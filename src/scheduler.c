@@ -3,7 +3,6 @@
 #include "include/mem.h"
 #include "include/utils.h"
 #include "include/pic.h"
-#include "include/strings.h"
 
 scheduler_t scheduler;
 
@@ -11,8 +10,8 @@ scheduler_t scheduler;
 // switches to the new stack
 // @param the address of the old stack pointer
 // @param the new stack pointer
-extern void context_switch(void** old_sp, void* new_sp);
-extern void first_context_switch(void* new_sp);
+extern void context_switch(void** old_sp, void* new_sp, void* old_fpu, void* new_fpu);
+extern void first_context_switch(void* new_sp, void* new_fpu);
 
 
 
@@ -42,8 +41,52 @@ int scheduler_find_next() {
     }
     return -2;
 }
+//testing harmonic
+//@param t the period of the new task
+// @return 0 if harmonic, -1 if not
+int scheduler_test_harmonic(uint32_t t) {
+    if (t == 0) return -1;
 
-// finds the next runnable task and context switches to it
+    for (int i = -1; i < (int)(scheduler.run_queue->size + scheduler.wait_queue_size); i++)
+    {
+        uint32_t t_i;
+        if (i == -1) {
+            t_i = t;
+        }
+        else if (i < scheduler.run_queue->size) {
+            heap_node_t *node = &scheduler.run_queue->buffer[i];
+            tcb_t *tcb = (tcb_t *)node->obj;
+            if (tcb->is_idle) continue;
+            t_i = tcb->t;
+        } else {
+            tcb_t *tcb = scheduler.wait_queue[i - scheduler.run_queue->size];
+            if (tcb->is_idle) continue;
+            t_i = tcb->t;
+        }
+        for (int j = i + 1; j < (int)(scheduler.run_queue->size + scheduler.wait_queue_size); j++)
+        {
+            if (j < scheduler.run_queue->size) {
+
+                heap_node_t *node = &scheduler.run_queue->buffer[j];
+                tcb_t *tcb = (tcb_t *)node->obj;
+                if (tcb->is_idle) continue;
+                uint32_t t_j = tcb->t;
+                if (t_j % t_i != 0 && t_i % t_j != 0) {
+                    return -1;
+                }
+            } else {
+                tcb_t *tcb = scheduler.wait_queue[j - scheduler.run_queue->size];
+                if (tcb->is_idle) continue;
+                uint32_t t_j = tcb->t;
+                if (t_j % t_i != 0 && t_i % t_j != 0) {
+                    return -1;
+                }
+            }
+        }
+    }
+    return 0;
+        
+}
 // TODO: need to check if harmonic
 // will test if a task is schedulable
 // @param c the computation time of the task
@@ -76,10 +119,14 @@ int scheduler_test_utilization(uint32_t c, uint32_t t) {
     }
     double rms_lookup = rms_utilization_table[idx];
     if (utilization > rms_lookup) {
-        return -1; // not schedulable
+        if (utilization > 1.0) {
+            return -1; // not schedulable
+        }
+        return scheduler_test_harmonic(t); // check if harmonic
     }
     return 0; // schedulable
 }
+
 // A new worker can outrank the running thread before its next tick.
 // Move the selected node to the root, shifting its ancestors down one
 // level. Both child subtrees remain heaps for heap_remove to sift down.
@@ -126,7 +173,11 @@ void thread_stub(void* eip, void* args){
 }
 // initializes the stack for a task
 int scheduler_init_stack(tcb_t* task) {
+    memset(task->fpu_state, 0, FPU_STATE_SIZE);
+    *(uint16_t*)task->fpu_state = 0x037F;
+    *(uint32_t*)((uint8_t*)task->fpu_state + 24) = 0x1F80;
     uint32_t* esp = task->esp;
+    *--esp = (uint32_t)task->tid; // tid, mostly for debugging and padding for alignment
     *--esp = (uint32_t)scheduler_thread_exit;
     *--esp = (uint32_t)task->args;
     *--esp = (uint32_t)task->eip; // will call into this
@@ -173,15 +224,9 @@ int scheduler_preempt(){
 }
 void scheduler_context_switch(tcb_t *prev, tcb_t *next) {
     uint32_t flags = irq_save();
-    char prev_buf[10];
-    char next_buf[10];
-    char period_buf[10];
     if (prev != NULL && prev->state == RUNNING) prev->state = RUNNABLE;
     next->state = RUNNING;
     scheduler.current = next;
-    itoa(prev_buf, 10, prev->tid);
-    itoa(next_buf, 10, next->tid);
-    itoa(period_buf, 10, prev->period_cnt);
     //terminal_writestring("CS: ");
     // terminal_writestring(prev_buf);
     // terminal_writestring(" to ");
@@ -195,10 +240,10 @@ void scheduler_context_switch(tcb_t *prev, tcb_t *next) {
     //get_esp(&prev->esp);
     if (scheduler.has_switched == 0) {
         scheduler.has_switched = 1;
-        first_context_switch(next->esp);
+        first_context_switch(next->esp, next->fpu_state);
     }
     else {
-        context_switch(&prev->esp, next->esp);
+        context_switch(&prev->esp, next->esp, prev->fpu_state, next->fpu_state);
     }
     irq_restore(flags);
 }
@@ -271,9 +316,12 @@ void scheduler_handle_tick(void) {
 // default behavior if no tasks are running
 void scheduler_busy_run(void* args){
     while (1) {
-        //__asm__ volatile ("cli");
-        //scheduler_preempt();
-        //__asm__ volatile ("sti");
+        uint32_t flags = irq_save();
+        if (scheduler.zombie_queue_size > 0) {
+            scheduler_thread_clean();
+        }
+        irq_restore(flags);
+        __asm__ volatile ("hlt" ::: "memory");
     }
 }
 int scheduler_init(){
@@ -286,7 +334,6 @@ int scheduler_init(){
     if (!idle) goto fail_buffer;
     void *frame = mem_kalloc(PAGE_PAYLOAD_SIZE);
     if (!frame) goto fail_idle;
-    void *new_stack = (uint8_t *)frame + PAGE_PAYLOAD_SIZE;
     idle->is_idle = 1;
     idle->tid = 0;
     idle->pid = 0; // main pid
@@ -295,14 +342,15 @@ int scheduler_init(){
     idle->budget = IDLE_PRIO;
     idle->period_cnt = -1;
     idle->eip = (void*) scheduler_busy_run;
-    idle->esp = (void*) new_stack;
+    idle->fpu_state = (uint8_t*)frame + THREAD_STACK_SIZE;
+    idle->esp = idle->fpu_state;
     idle->frame = frame;
     if (scheduler_init_stack(idle) < 0 || scheduler_create_task(idle, idle->t) < 0) {
         mem_kfree(frame);
         goto fail_idle;
     }
-    idle->state = RUNNING;
-    scheduler.current = idle;
+    idle->state = RUNNABLE;
+    scheduler.current = NULL;
     return 0;
 
 fail_idle:

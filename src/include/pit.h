@@ -9,6 +9,7 @@
 #define PIT_CH2       0x42  
 #define PIT_CMD       0x43
 #define PIT_INPUT_HZ  1193182
+#define SCHEDULER_TICK_HZ 100  // 10 ms per scheduler tick
 
 
 // Command byte: channel 0, lobyte/hibyte, mode 3 (square wave), binary

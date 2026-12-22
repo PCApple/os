@@ -203,19 +203,14 @@ pushl %eax
   pushl %eax  
   iret
 irq_0:
-  pushl %ebp
+  // IRQ0 can interrupt any instruction. Preserve the interrupted registers.
+  pushal
+  cld
   movl %esp, %ebp
-  pushl $0x0 // error code
-  pushl %eax 
-  pushl %ecx
-  pushl %edx
-  pushl $0x20 // error no
+  andl $-16, %esp
+  subl $12, %esp
+  pushl $0x20
   call irq_handler
-  addl $8, %esp
-  pushl %edx
-  pushl %ecx
-  pushl %eax
-  addl $8, %esp
-  leave
+  movl %ebp, %esp
+  popal
   iret
-  
