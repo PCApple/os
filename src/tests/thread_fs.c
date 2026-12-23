@@ -1,3 +1,4 @@
+#include "../include/terminal.h"
 #include "../include/tests.h"
 #include "../include/fs.h"
 #include "../include/thread.h"

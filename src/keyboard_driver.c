@@ -1,4 +1,7 @@
 #include "include/keyboard_driver.h"
+#include "include/io.h"
+#include "include/circular_queue.h"
+
 static circular_queue_t key_queue;
 
 held_keys_t held_keys = {0, 0}; // Initialize held keys to 0
@@ -84,7 +87,21 @@ char get_char() {
             return 0;
         }
         else {
-            if (held_keys.hold_keys & ((1 << 0) | (1 << 1)) || held_keys.toggle_keys & (1 << 0)) {
+            
+            if (held_keys.toggle_keys & (1 << 0)) {
+                // Caps lock is on
+                if (sc >= 0 && sc < 128) {
+                    char c = kbd_US[sc];
+                    if (c >= 'a' && c <= 'z') {
+                        if (held_keys.hold_keys & ((1 << 0) | (1 << 1))) {
+                            return c; // Shift is held down, return lowercase
+                        }
+                        return c - ('a' - 'A'); // Convert to uppercase
+                    }
+                    return c;
+                }
+            }
+            else if (held_keys.hold_keys & ((1 << 0) | (1 << 1))) {
                 // Shift is held down
                 if (sc >= 0 && sc < 128) {
                     return shift_up_table[sc];
@@ -103,19 +120,27 @@ char get_char() {
 void keyboard_handler() {
     char c = get_char();
     if ((uint8_t)c != 0) {
-        printk("%c", c); // Print the character to the console
-        //cq_enqueue(&key_queue, (uint32_t)c);
+        cq_enqueue(&key_queue, (uint32_t)c);
     }
 }
 
 int keyboard_read_key(char* out) {
-    if (cq_dequeue(&key_queue, (uint32_t*)out) == 0) {
+    if (out == NULL) {
+        return -1; // Invalid output pointer
+    }
+    uint32_t output;
+    if (cq_dequeue(&key_queue, &output) == 0) {
+        *out = (char)output;
         return 0;
     }
     return -1;
 }
 
-void keyboard_init() {
+int keyboard_init() {
     // Initialize the keyboard driver here
-    cq_init(&key_queue, 128);
+    if (cq_init(&key_queue, 128) != 0){
+        return -1; // Failed to initialize the circular queue
+    }
+    return 0;
+
 }

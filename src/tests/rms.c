@@ -1,3 +1,4 @@
+#include "../include/terminal.h"
 /* Diskless QEMU guest. One character per completed PIT interval. */
 #include "../include/gdt.h"
 #include "../include/mem.h"

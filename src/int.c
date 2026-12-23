@@ -1,3 +1,4 @@
+#include "include/terminal.h"
 #include "include/int.h"
 
 

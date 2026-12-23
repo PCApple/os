@@ -6,6 +6,14 @@ C_SOURCES := \
     mutex.c \
     semaphore.c \
     print.c \
+    terminal.c \
+    shell.c \
+    programs.c \
+    programs/cd.c \
+    programs/clear.c \
+    programs/echo.c \
+    programs/help.c \
+    programs/ps.c \
     circular_queue.c \
     strings.c \
     int.c \

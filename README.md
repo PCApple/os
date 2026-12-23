@@ -27,6 +27,13 @@ The kernel runs block-cache, filesystem, and scheduler tests on boot. Their
 cases live under `src/tests/`, with a shared runner in `src/tests.c`. Use a
 disposable writable ATA drive 1 for the disk-backed tests in QEMU.
 
+Run `make -C tests keyboard` for the standalone QEMU keyboard suite.
+It injects Set 1 bytes through the emulated keyboard controller and checks
+IRQ1 delivery, translation, modifiers, read boundaries, and queue overflow.
+The guest initializes its own keyboard queue, so it does not exercise the
+normal boot sequence. It prints a final pass count and fails the target if
+any case fails.
+
 Run `make -C tests scheduler` to run just the scheduler suite headlessly in
 QEMU without disk images. It uses the same cases as the boot suite. Cases in
 `src/tests/scheduler_cases.c` cover the ready heap, RMS admission, budget

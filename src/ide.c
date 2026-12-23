@@ -1,3 +1,4 @@
+#include "include/terminal.h"
 #include "include/ide.h"
 #include "include/strings.h"
 #include "include/print.h"
