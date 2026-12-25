@@ -6,13 +6,17 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/src"
 qemu=(qemu-system-i386 -hda os.img -hdb data.img -m 256M)
 
 if (( $# > 1 )); then
-    echo "Usage: ./run.sh [normal|gdbgui|threads|thread-fs]" >&2
+    echo "Usage: ./run.sh [normal|kernel|gdbgui|threads|thread-fs]" >&2
     exit 2
 fi
 
 case ${1-normal} in
     normal)
         exec "${qemu[@]}"
+        ;;
+    kernel)
+        make casos
+        exec "${qemu[@]}" -kernel ../casos
         ;;
     threads)
         make -C ../tests .build/scheduler/rms.elf
@@ -33,7 +37,7 @@ case ${1-normal} in
         gdbgui --gdb-cmd 'gdb ../casos -ex "target remote 127.0.0.1:1234"'
         ;;
     *)
-        echo "Usage: ./run.sh [normal|gdbgui|threads|thread-fs]" >&2
+        echo "Usage: ./run.sh [normal|kernel|gdbgui|threads|thread-fs]" >&2
         exit 2
         ;;
 esac

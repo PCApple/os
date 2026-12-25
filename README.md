@@ -1,9 +1,11 @@
 My operating system
 
-Run `./build.sh` from the repository root to build `casos` in that root and generate
-disassembly in `src/dissasm/`. If the boot image is mounted at `/mnt/casos`,
+Run `./build.sh` from the repository root to build `casos` there.
+Use `./build.sh --disassemble` to also generate disassembly in `src/dissasm/`.
+If the boot image is mounted at `/mnt/casos`,
 the script also copies the kernel into its boot directory. Run `./run.sh`
 or `./run.sh normal` to boot QEMU using the disk images in `src/`.
+Run `./run.sh kernel` to rebuild and boot the local kernel directly with the same disks, bypassing the boot image copy.
 Run `./run.sh gdbgui` to start QEMU paused and open gdbgui with kernel
 symbols. Use `continue` in GDB to boot. Stopping the gdbgui server stops QEMU.
 

@@ -3,7 +3,7 @@ CFLAGS = -std=c99 -g -O0 -Wall -Wextra -fno-builtin -ffunction-sections -fdata-s
 BUILD = .build
 
 # Each suite has its own main and can link its own fixtures and kernel objects.
-HOST_SUITES := fs_lookup
+HOST_SUITES := fs_lookup commands
 SUITE_BINS := $(addprefix $(BUILD)/,$(HOST_SUITES))
 
 QEMU ?= qemu-system-i386
@@ -119,3 +119,17 @@ keyboard: $(SCHEDULER_BUILD)/keyboard.elf
 
 $(SCHEDULER_BUILD)/keyboard.elf: $(KEYBOARD_OBJECTS) ../src/casos.ld Makefile
 	$(LD) -m elf_i386 --gc-sections -T ../src/casos.ld --wrap=keyboard_handler -o $@ $(KEYBOARD_OBJECTS)
+
+# Run the shell commands against the kernel filesystem and a RAM disk.
+.PHONY: commands
+commands: $(BUILD)/commands
+	$<
+
+COMMAND_OBJECTS := $(addprefix $(BUILD)/kernel/programs/,cd.o ls.o mkdir.o)
+$(COMMAND_OBJECTS): | $(BUILD)/kernel/programs
+$(BUILD)/kernel/programs: | $(BUILD)/kernel
+	mkdir -p $@
+# Keep the shell command separate from the host libc mkdir symbol.
+$(BUILD)/commands.o $(BUILD)/kernel/programs/mkdir.o: CPPFLAGS += -Dmkdir=command_mkdir
+$(BUILD)/commands: $(COMMAND_OBJECTS) $(addprefix $(BUILD)/kernel/,fs.o strings.o block_cache.o print.o)
+-include $(COMMAND_OBJECTS:.o=.d)

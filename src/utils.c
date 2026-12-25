@@ -59,6 +59,23 @@ int memcpy(void* dest, void* src, uint32_t n) {
     }
     return 0;
 }
+
+int memmove(void* dest, const void* src, uint32_t n) {
+    if (dest == NULL || src == NULL) return -1;
+    if (n == 0) return 0;
+    uint8_t* d = dest;
+    const uint8_t* s = src;
+    if (d < s) {
+        for (uint32_t i = 0; i < n; i++) {
+            d[i] = s[i];
+        }
+    } else {
+        for (uint32_t i = n; i > 0; i--) {
+            d[i - 1] = s[i - 1];
+        }
+    }
+    return 0;
+}
 int hash_to_idx(int idx, uint32_t array_size) {
     uint32_t x = (uint32_t)idx;  // preserves bit pattern for negatives
 

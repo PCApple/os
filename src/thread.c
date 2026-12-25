@@ -3,6 +3,7 @@
 #include "include/mem.h"
 #include "include/tcb.h"
 #include "include/utils.h"
+#include "include/strings.h"
 
 tcb_t * tcb_array;
 uint32_t tcb_count;
@@ -87,6 +88,14 @@ int thread_create(void *func, thread_args_t *args) {
     memset(new_tcb,0,sizeof(tcb_t));
     irq_restore(flags);
     return -1;
+  }
+  if (args->name != NULL) {
+    size_t name_len = strlen(args->name);
+    size_t copy_len = name_len < THREAD_NAME_MAX - 1 ? name_len : THREAD_NAME_MAX - 1;
+    memcpy(new_tcb->name, (void*) args->name, copy_len);
+    new_tcb->name[copy_len] = '\0';
+  } else {
+    new_tcb->name[0] = '\0'; // Empty name
   }
   int ret_val = new_tcb->tid;
   irq_restore(flags);

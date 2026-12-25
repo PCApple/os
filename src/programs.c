@@ -1,4 +1,8 @@
 #include "include/programs.h"
+#include "include/utils.h"
+#include "include/mem.h"
+#include "include/strings.h"
+#include "include/print.h"
 
 
 
@@ -47,5 +51,7 @@ int program_init(void)
     program_register("ps", 2, 1, 5, 0, PAGE_PAYLOAD_SIZE, ps);
     program_register("help", 4, 1, 5, 0, PAGE_PAYLOAD_SIZE, help);
     program_register("cd", 2, 1, 5, 0, PAGE_PAYLOAD_SIZE, cd);
+    program_register("mkdir", 5, 1, 5, 0, PAGE_PAYLOAD_SIZE, mkdir);
+    program_register("ls", 2, 1, 5, 0, PAGE_PAYLOAD_SIZE, ls);
     return 0;
 }

@@ -14,6 +14,8 @@ C_SOURCES := \
     programs/echo.c \
     programs/help.c \
     programs/ps.c \
+    programs/ls.c \
+    programs/mkdir.c \
     circular_queue.c \
     strings.c \
     int.c \

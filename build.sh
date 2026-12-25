@@ -4,7 +4,18 @@ set -e
 repo_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 cd -- "$repo_dir/src"
 
-make casos disassemble
+targets=(casos)
+for option in "$@"; do
+    case "$option" in
+        --disassemble|--disasmeble) targets+=(disassemble) ;;
+        *)
+            echo "Usage: ./build.sh [--disassemble]" >&2
+            exit 2
+            ;;
+    esac
+done
+
+make "${targets[@]}"
 echo "built casos"
 if mountpoint -q /mnt/casos && [[ -d /mnt/casos/boot ]]; then
     sudo cp "$repo_dir/casos" /mnt/casos/boot/casos

@@ -2,6 +2,15 @@
 
 ## Scheduler
 
+### SCH-010 — Thread initialization clears memory before checking allocation
+
+Open, confirmed by inspection. [thread_init](src/thread.c) calls memset
+on tcb_array before checking for NULL. Force the first allocation to fail
+as in init_handles_tcb_allocation_failure in src/tests/scheduler_cases.c.
+This attempts a write at address zero, risking corruption or a fault.
+Runtime impact unverified. The scheduler fixture also rejects allocations
+over one page, so increasing the TCB size can expose this path.
+
 ### SCH-001 — Period counter overflow can replenish a budget early
 
 **Status** — Confirmed, deferred
@@ -68,7 +77,79 @@ increment. Protect the consumer's dequeue on this single-core kernel.
 A temporary QEMU case failed with Caps Lock on and Shift held while
 pressing `1` and `/`. The Caps Lock branch returns `1/` instead of `!?`.
 
+## Filesystem
+
+### SH-003 — Shell path buffer handling
+
+Partially fixed. src/programs/cd.c now clears shell.cwd before copying.
+Both cd .. and cd ../home/../etc pass in `make -C tests commands`.
+Run `make -C tests sanitize` to reproduce a stack-use-after-scope with
+ls . in src/programs/ls.c. The inner new_path expires before fs_open.
+src/programs/mkdir.c also ignores path normalization failure, risking
+an invalid path on overflow (unverified).
+
+### FS-001 — Shell directories disappear after reboot
+
+Open pending reboot verification. The mkdir cache reset cases in
+`make -C tests commands` pass on the simulated disk. In QEMU, run `mkdir persistx` and `ls`, then
+restart with the same disk. [mkdir](src/programs/mkdir.c) can leave
+directory changes in memory only.
+
+### FS-002 — Filesystem flush hides disk write errors
+
+Reopened after rollback. Force disk_write to fail on a dirty block.
+[cache_flush_all](src/block_cache.c) retains the dirty block but does
+not report the failure to [fs_flush](src/fs.c).
+
+## Strings
+
+### STR-001 — strcpy reads the destination before copying
+
+Open by inspection. [strcpy](src/strings.c) limits the copy to the old
+destination length. With a zeroed eight-byte destination and source
+"child", it passes zero to strncpy. An uninitialized destination risks
+an out-of-bounds read in strlen. Runtime verification pending.
+
 ## Resolved
+
+### SH-005 — ls requires an optional argument
+
+Resolved. src/programs/ls.c selects shell.cwd when argc is one.
+Verified the no-argument listing in `make -B -C tests test`. The
+relative path lifetime issue remains open under SH-003.
+
+### SH-004 — cd accepts files
+
+Resolved. src/programs/cd.c checks fs_is_a_file before opening the path.
+Verified with `make -B -C tests test`. The regular file case rejects
+/home/file and preserves /home as the working directory.
+
+### BLD-011 — Command tests failed to link printk
+
+Resolved. Link the real print.o in tests/Makefile so cd diagnostics use
+the fixture terminal. Verified with make -C tests commands (24 passed,
+four known command failures). Moved the cd diagnostic after successful
+path resolution to avoid printing an uninitialized buffer on failure.
+
+### BLD-010 — Conflicting command buffers
+
+Resolved. Only mkdir.c still defines a global new_path. The duplicate
+symbols in cd.c and ls.c are gone. Verified with `make -B -C src`.
+
+### FS-003 — Reverse directory traversal omitted names
+
+Retired with removal of fs_inode_to_path. The stale test reference
+prevented linking fs_lookup. Moved seven path and buffer cases to
+fs_build_full_path, which resolves strings without reverse inode lookup.
+All 73 filesystem tests pass under `make -C tests test`.
+
+### SCH-009 — ps leaves interrupts disabled
+
+Resolved. In QEMU, running `ps` displayed a fresh prompt but ignored
+`echo ok` because [scheduler_print_running_threads](src/scheduler.c)
+left interrupts disabled. It now restores the saved flags and returns
+zero. After rebuilding, two consecutive rounds of `ps` followed by
+`echo ok` each printed the thread list, echoed ok and returned to the prompt.
 
 ### TERM-006 — VGA cursor stayed behind while typing
 

@@ -210,6 +210,10 @@ int fs_lseek(
  * Directory operations
  * ========================================================= */
 
+/* Normalize into a separate buffer without checking directory existence.
+ * Relative paths require an absolute cwd. Return 0 on success, -1 on error. */
+int fs_build_full_path(const char *path, const char *cwd, char *path_buf, size_t buf_size);
+
 int fs_mkdir(const char *path);
 
 /* Copy one dir_entry_t. Return 1 if more entries remain, 0 for the final
@@ -226,5 +230,7 @@ int fs_readdir(
 
 int fs_unlink(const char *path);
 
+int fs_is_a_file(const char *path);
+int fs_is_a_directory(const char *path);
 
 #endif

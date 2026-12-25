@@ -1,4 +1,6 @@
 #include "include/shell.h"
+#include "include/mem.h"
+#include "include/strings.h"
 static int shell_c_val = 1;
 static int shell_t_val = 5;
 
@@ -8,7 +10,6 @@ int shell_run_command(char* input, size_t n) {
     // time to count args and split them into argv
     shell.argc = 0;
     size_t i = 0;
-    char token;
     while (i < n && shell.argc < MAX_ARGS) {
         while (i < n && (input[i] == ' ' || input[i] == '\t')){
             i++;
@@ -51,7 +52,7 @@ int shell_init() {
     memset(shell.argv, 0, sizeof(shell.argv));
     shell.last_status = 0;
     shell.running = 0;
-    thread_args_t args = {shell_c_val, shell_t_val, NULL};
+    thread_args_t args = {shell_c_val, shell_t_val, NULL, "shell"};
     int ret = thread_create(shell_exec, &args);
     if (ret < 0) {
         return -1;

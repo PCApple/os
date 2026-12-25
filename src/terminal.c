@@ -96,6 +96,7 @@ static void terminal_write_char(char c)
     terminal_next_row();
 }
 
+
 void terminal_putchar(char c)
 {
   terminal_write_char(c);
@@ -107,6 +108,22 @@ void terminal_writestring(const char* data)
   while (*data)
     terminal_write_char(*data++);
   terminal_update_cursor();
+}
+
+void terminal_write_hex(uint32_t value)
+{
+  char buffer[9]; // 8 hex digits + null terminator
+  buffer[8] = '\0';
+  for (int i = 7; i >= 0; --i) {
+    uint8_t digit = value & 0xF;
+    if (digit < 10) {
+      buffer[i] = '0' + digit;
+    } else {
+      buffer[i] = 'A' + (digit - 10);
+    }
+    value >>= 4;
+  }
+  terminal_writestring(buffer);
 }
 
 void terminal_clear()

@@ -3,10 +3,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
-#include "utils.h"
-#include "mem.h"
-#include "strings.h"
-#include "print.h"
+
 #define MAX_NAME_SIZE 16
 #define MAX_PROGS 16
 typedef struct program {
@@ -23,6 +20,8 @@ int clear(int argc, char **argv);
 int ps(int argc, char **argv);
 int help(int argc, char**argv);
 int cd(int argc, char**argv);
+int mkdir(int argc, char**argv);
+int ls(int argc, char**argv);
 
 int program_run(int argc, char** argv);
 int program_register(char* name, size_t name_len, uint32_t c, uint32_t t, uint32_t flags, size_t stack, int(*func)(int,char**));

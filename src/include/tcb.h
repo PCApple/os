@@ -4,6 +4,7 @@
 #define MAX_TASKS 64
 #define FPU_STATE_SIZE 512
 #define THREAD_STACK_SIZE (PAGE_PAYLOAD_SIZE - FPU_STATE_SIZE)
+#define THREAD_NAME_MAX 16
 typedef enum thread_state {
   UNUSED, // set when the thread is not in use
   SETUP,
@@ -31,5 +32,7 @@ typedef struct task_control_block {
   void* eip;
   void* args;
   void* fpu_state;
+  char name[THREAD_NAME_MAX];
+  
 } tcb_t;
 #endif
