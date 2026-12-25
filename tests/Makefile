@@ -3,7 +3,7 @@ CFLAGS = -std=c99 -g -O0 -Wall -Wextra -fno-builtin -ffunction-sections -fdata-s
 BUILD = .build
 
 # Each suite has its own main and can link its own fixtures and kernel objects.
-HOST_SUITES := fs_lookup
+HOST_SUITES := fs_lookup commands
 SUITE_BINS := $(addprefix $(BUILD)/,$(HOST_SUITES))
 
 QEMU ?= qemu-system-i386
@@ -16,8 +16,8 @@ SCHEDULER_OBJECTS := $(SCHEDULER_KERNEL) $(SCHEDULER_BUILD)/kernel/tests/schedul
 	$(SCHEDULER_BUILD)/kernel/tests/scheduler_cases.o
 
 LIVE_KERNEL := $(SCHEDULER_KERNEL) $(addprefix $(SCHEDULER_BUILD)/kernel/, \
-	pit.o int.o gdt.o asm/lgdt.o mem.o)
-RMS_OBJECTS := $(LIVE_KERNEL) $(SCHEDULER_BUILD)/kernel/print.o $(SCHEDULER_BUILD)/kernel/tests/rms.o
+	pit.o int.o gdt.o asm/lgdt.o mem.o tests/keyboard_stub.o)
+RMS_OBJECTS := $(LIVE_KERNEL) $(SCHEDULER_BUILD)/kernel/print.o $(SCHEDULER_BUILD)/kernel/terminal.o $(SCHEDULER_BUILD)/kernel/tests/rms.o
 PIT_OBJECTS := $(LIVE_KERNEL) $(SCHEDULER_BUILD)/kernel/tests/pit_scheduler.o
 
 .PHONY: test all scheduler pit threads rms coverage sanitize clean
@@ -47,13 +47,13 @@ $(BUILD)/fs_lookup: $(BUILD)/kernel/fs.o $(BUILD)/kernel/strings.o
 scheduler: $(SCHEDULER_BUILD)/scheduler.elf
 pit: $(SCHEDULER_BUILD)/pit.elf
 threads rms: $(SCHEDULER_BUILD)/rms.elf
-scheduler pit threads rms:
+scheduler pit threads rms keyboard:
 	@status=0; timeout 15s $(QEMU) -kernel "$<" -display none -serial none -monitor none \
 		-no-reboot -debugcon stdio -device isa-debug-exit,iobase=0xf4,iosize=4 || status=$$?; \
 	case $$status in \
 		33) exit 0 ;; \
 		35) exit 1 ;; \
-		*) echo "Scheduler test guest stopped before completion (QEMU status $$status)" >&2; exit 1 ;; \
+		*) echo "Test guest stopped before completion (QEMU status $$status)" >&2; exit 1 ;; \
 	esac
 
 $(SCHEDULER_BUILD)/rms.elf: $(RMS_OBJECTS) ../src/casos.ld Makefile
@@ -108,3 +108,28 @@ $(SCHEDULER_BUILD)/stress.elf: $(STRESS_OBJECTS) ../src/casos.ld Makefile
 .PHONY: stress
 stress: $(SCHEDULER_BUILD)/stress.elf
 	QEMU="$(QEMU)" ./scheduler-stress.sh "$<" $(CASES)
+
+# Inject Set 1 bytes through the emulated i8042 and run the real IRQ1 path.
+KEYBOARD_OBJECTS := $(addprefix $(SCHEDULER_BUILD)/kernel/,asm/boot.o asm/int_table.o \
+	asm/lgdt.o gdt.o int.o pic.o mem.o strings.o utils.o keyboard_driver.o \
+	circular_queue.o tests/keyboard.o)
+-include $(KEYBOARD_OBJECTS:.o=.d)
+.PHONY: keyboard
+keyboard: $(SCHEDULER_BUILD)/keyboard.elf
+
+$(SCHEDULER_BUILD)/keyboard.elf: $(KEYBOARD_OBJECTS) ../src/casos.ld Makefile
+	$(LD) -m elf_i386 --gc-sections -T ../src/casos.ld --wrap=keyboard_handler -o $@ $(KEYBOARD_OBJECTS)
+
+# Run the shell commands against the kernel filesystem and a RAM disk.
+.PHONY: commands
+commands: $(BUILD)/commands
+	$<
+
+COMMAND_OBJECTS := $(addprefix $(BUILD)/kernel/programs/,cd.o ls.o mkdir.o)
+$(COMMAND_OBJECTS): | $(BUILD)/kernel/programs
+$(BUILD)/kernel/programs: | $(BUILD)/kernel
+	mkdir -p $@
+# Keep the shell command separate from the host libc mkdir symbol.
+$(BUILD)/commands.o $(BUILD)/kernel/programs/mkdir.o: CPPFLAGS += -Dmkdir=command_mkdir
+$(BUILD)/commands: $(COMMAND_OBJECTS) $(addprefix $(BUILD)/kernel/,fs.o strings.o block_cache.o print.o)
+-include $(COMMAND_OBJECTS:.o=.d)

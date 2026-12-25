@@ -37,6 +37,7 @@ int_table:
   .long 0 // 30
   .long 0 // 31
   .long irq_0 // timer i think
+  .long irq_1 // keyboard
 .text
 .align 4
 exception_0:
@@ -210,6 +211,17 @@ irq_0:
   andl $-16, %esp
   subl $12, %esp
   pushl $0x20
+  call irq_handler
+  movl %ebp, %esp
+  popal
+  iret
+irq_1:
+  pushal
+  cld
+  movl %esp, %ebp
+  andl $-16, %esp
+  subl $12, %esp
+  pushl $0x21
   call irq_handler
   movl %ebp, %esp
   popal

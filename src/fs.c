@@ -254,6 +254,7 @@ int fs_lookup_parent(const char *path, inode_handle_t *parent_handle) {
     return path ? fs_lookup_parent_len(path, strlen(path), parent_handle) : -1;
 }
 
+
 /* Allocate an inode representable in a directory entry. */
 int fs_alloc_inode(void) {
     cache_block_t *block = cache_get(0);
@@ -713,7 +714,39 @@ done:
     fs_unpin(parent.block, parent_locked);
     return result;
 }
+int fs_lookup_inode(const char *path, inode_handle_t *handle)
+{
+    if (!path || !handle || path[0] != '/')
+        return -1;
 
+    uint32_t index;
+
+    // Special case for root
+    if (path[1] == '\0') {
+        cache_block_t *block = cache_get(0);
+        if (!block) return -1;
+
+        index = ((superblock_t *)block->data)->root_inode;
+        cache_release(block);
+    } else {
+        inode_handle_t parent;
+        char name[MAX_FILENAME_LEN + 1];
+
+        if (fs_parent_and_name(path, 1, &parent, name) < 0)
+            return -1;
+
+        inode_t dir = *parent.inode;
+        cache_release(parent.block);
+
+        int result = fs_lookup_dir_entry_inode_index(&dir, name);
+        if (result < 0)
+            return -1;
+
+        index = result;
+    }
+
+    return fs_get_inode(index, handle);
+}
 int fs_create(const char *path) {
     FS_GUARD;
     return fs_create_node(path, FILE_TYPE_FILE);
@@ -996,5 +1029,87 @@ int fs_flush(void) {
     FS_GUARD;
     int result = fs_reclaim_unlinked();
     cache_flush_all();
+    return result;
+}
+
+/* Copy the first matching child name while its directory block is held. */
+int fs_lookup_name_by_inode(inode_t *dir, uint32_t inode_index, char *name_buf, size_t buf_size) {
+    if (!dir || dir->type != FILE_TYPE_DIRECTORY || !name_buf || !buf_size)
+        return -1;
+
+    uint32_t remaining = dir->size / sizeof(dir_entry_t);
+    for (uint32_t index = 0; remaining; ++index) {
+        uint32_t number;
+        if (fs_map_block(dir, index, 0, &number) < 0 || !number) return -1;
+        cache_block_t *block = cache_get(number);
+        if (!block) return -1;
+
+        dir_entry_t *entries = (dir_entry_t *)block->data;
+        uint32_t count = remaining < ENTRIES_PER_DIR_BLOCK ? remaining : ENTRIES_PER_DIR_BLOCK;
+        for (uint32_t slot = 0; slot < count; ++slot) {
+            if (entries[slot].inode_index != inode_index) continue;
+            char *name = entries[slot].filename;
+            size_t len = 0;
+            while (len < sizeof(entries[slot].filename) && name[len]) ++len;
+            if (!len || len == sizeof(entries[slot].filename) ||
+                strcmp(name, ".") == 0 || strcmp(name, "..") == 0) continue;
+            if (len < buf_size) memcpy(name_buf, (void*)name, len + 1);
+            cache_release(block);
+            return len < buf_size ? 0 : -1;
+        }
+        cache_release(block);
+        remaining -= count;
+    }
+    return -1;
+}
+
+int fs_build_full_path(const char *path, const char *cwd, char *path_buf, size_t buf_size) {
+    if (!path || !*path || !path_buf || buf_size < 2) return -1;
+    if (*path != '/' && (!cwd || *cwd != '/')) return -1;
+
+    /* Walk backwards so components canceled by ".." never need buffer space. */
+    const char *parts[] = {path, *path == '/' ? NULL : cwd};
+    size_t start = buf_size - 1;
+    size_t parents = 0;
+    for (unsigned part = 0; part < 2 && parts[part]; ++part) {
+        const char *base = parts[part];
+        const char *cursor = base + strlen(base);
+        while (cursor > base) {
+            while (cursor > base && cursor[-1] == '/') --cursor;
+            const char *end = cursor;
+            while (cursor > base && cursor[-1] != '/') --cursor;
+            size_t len = end - cursor;
+            if (!len || (len == 1 && cursor[0] == '.')) continue;
+            if (len == 2 && cursor[0] == '.' && cursor[1] == '.') {
+                ++parents;
+                continue;
+            }
+            if (parents) {
+                --parents;
+                continue;
+            }
+            if (len >= start) return -1;
+            start -= len;
+            memmove(path_buf + start, cursor, len);
+            path_buf[--start] = '/';
+        }
+    }
+    if (start == buf_size - 1) path_buf[--start] = '/';
+    path_buf[buf_size - 1] = '\0';
+    memmove(path_buf, path_buf + start, buf_size - start);
+    return 0;
+}
+int fs_is_a_file(const char *path) {
+    inode_handle_t handle;
+    if (fs_lookup_inode(path, &handle) < 0) return 0;
+    int result = handle.inode->type == FILE_TYPE_FILE;
+    cache_release(handle.block);
+    return result;
+}
+int fs_is_a_directory(const char *path) {
+    inode_handle_t handle;
+    if (fs_lookup_inode(path, &handle) < 0) return 0;
+    int result = handle.inode->type == FILE_TYPE_DIRECTORY;
+    cache_release(handle.block);
     return result;
 }

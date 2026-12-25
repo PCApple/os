@@ -8,6 +8,7 @@ int ceiling(int numerator, int denominator);
 int memcmp(void *s1, void *s2, uint32_t n);
 int memset(void* source, int value, uint32_t n);
 int memcpy(void* dest, void* src, uint32_t n);
+int memmove(void* dest, const void* src, uint32_t n);
 
 static inline uint32_t irq_save(void) {
     uint32_t flags;

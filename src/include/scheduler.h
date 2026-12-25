@@ -124,4 +124,6 @@ int scheduler_get_idx_by_tid(uint32_t tid);
 void scheduler_busy_run(void* args);
 
 void scheduler_handle_tick(void);
+
+int scheduler_print_running_threads();
 #endif

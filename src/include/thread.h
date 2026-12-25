@@ -7,6 +7,7 @@ typedef struct thread_args {
     uint32_t c;
     uint32_t t;
     void* args;
+    const char* name; // NOTE: name can be NULL
 } thread_args_t;
 
 extern tcb_t *tcb_array;

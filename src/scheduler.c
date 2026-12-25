@@ -1,4 +1,5 @@
 #include "include/scheduler.h"
+#include "include/terminal.h"
 #include "include/thread.h"
 #include "include/mem.h"
 #include "include/utils.h"
@@ -345,6 +346,7 @@ int scheduler_init(){
     idle->fpu_state = (uint8_t*)frame + THREAD_STACK_SIZE;
     idle->esp = idle->fpu_state;
     idle->frame = frame;
+    memcpy(idle->name, "idle", sizeof("idle"));
     if (scheduler_init_stack(idle) < 0 || scheduler_create_task(idle, idle->t) < 0) {
         mem_kfree(frame);
         goto fail_idle;
@@ -367,6 +369,71 @@ void scheduler_run() {
     __asm__ volatile ("cli" ::: "memory");
     scheduler_preempt();
    __asm__ volatile ("sti" ::: "memory");
+}
+
+int scheduler_print_running_threads() {
+    uint32_t flags = irq_save();
+    terminal_writestring("Running threads:\n");
+    for (int i = 0; i < scheduler.run_queue->size + scheduler.wait_queue_size + scheduler.zombie_queue_size; i++)
+    {
+        if (i < scheduler.run_queue->size) {
+            heap_node_t *node = &scheduler.run_queue->buffer[i];
+            tcb_t *tcb = (tcb_t *)node->obj;
+            terminal_writestring("Thread ID: ");
+            terminal_write_hex(tcb->tid);
+            terminal_writestring(", State: ");
+            switch (tcb->state) {
+                case INITIALIZED:
+                    terminal_writestring("INITIALIZED");
+                    break;
+                case RUNNABLE:
+                    terminal_writestring("RUNNABLE");
+                    break;
+                case RUNNING:
+                    terminal_writestring("RUNNING");
+                    break;
+                case ZOMBIE:
+                    terminal_writestring("ZOMBIE");
+                    break;
+                default:
+                    terminal_writestring("UNKNOWN");
+                    break;
+            }
+            terminal_writestring(", Name: ");
+            if (tcb->name[0] != '\0') {
+                terminal_writestring(tcb->name);
+            } else {
+                terminal_writestring("N/A");
+            }
+            terminal_putchar('\n');
+        } else if (i < scheduler.run_queue->size + scheduler.wait_queue_size) {
+            tcb_t *tcb = scheduler.wait_queue[i - scheduler.run_queue->size];
+            terminal_writestring("Thread ID: ");
+            terminal_write_hex(tcb->tid);
+            terminal_writestring(", State: WAITING\n");
+            terminal_writestring(", Name: ");
+            if (tcb->name[0] != '\0') {
+                terminal_writestring(tcb->name);
+            } else {
+                terminal_writestring("N/A");
+            }
+            terminal_putchar('\n');
+        } else {
+            tcb_t *tcb = scheduler.zombie_queue[i - scheduler.run_queue->size - scheduler.wait_queue_size];
+            terminal_writestring("Thread ID: ");
+            terminal_write_hex(tcb->tid);
+            terminal_writestring(", State: ZOMBIE\n");
+            terminal_writestring(", Name: ");
+            if (tcb->name[0] != '\0') {
+                terminal_writestring(tcb->name);
+            } else {
+                terminal_writestring("N/A");
+            }
+            terminal_putchar('\n');
+        }
+    }
+    irq_restore(flags);
+    return 0;
 }
 
 

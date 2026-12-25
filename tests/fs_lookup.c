@@ -4,6 +4,7 @@
 
 /* These helpers are currently internal to fs.c, so keep declarations local. */
 int fs_lookup_dir_entry_inode_index(inode_t *, const char *);
+int fs_lookup_name_by_inode(inode_t *, uint32_t, char *, size_t);
 int fs_lookup_parent(const char *, inode_handle_t *);
 
 enum { BLOCKS = 64, INODE_START = 3, DIRECT = 20, INDIRECT = 21,
@@ -261,8 +262,78 @@ static void parent_two_handles(unsigned which) {
     unchanged(before);
 }
 
+void cache_mark_dirty(cache_block_t *block) {
+    (void)block;
+    CHECK(0 && "lookup must not dirty blocks");
+}
+
+static void child_name(unsigned which) {
+    inode_t *dir = inode(0);
+    dir->size = (ENTRIES_PER_DIR_BLOCK + 1) * sizeof(dir_entry_t);
+    dir->location.direct_pointers[1] = 33;
+    entry(30, 2, ".", 0);
+    entry(30, 3, "..", 0);
+    entry(33, 0, "child", 7);
+    entry(33, 1, "stale", 8);
+    if (which == 0) poison_on_release = 33;
+    if (which == 4) fail_block = 33;
+    const unsigned targets[] = {7, 7, 0, 8, 7};
+    char name[6] = "xxxxx";
+    int result = fs_lookup_name_by_inode(dir, targets[which], name, which == 1 ? 5 : 6);
+    if (which == 0) {
+        CHECK(result == 0);
+        CHECK(strcmp(name, "child") == 0);
+    } else {
+        CHECK(result == -1);
+    }
+    if (which == 4) CHECK(fail_hits == 1);
+    for (unsigned i = 0; i < BLOCKS; ++i) CHECK(held[i] == 0);
+}
+
+static const struct {
+    const char *path, *cwd, *expected;
+    size_t capacity;
+} path_cases[] = {
+    {"/", "/", "/", 32},
+    {"/", "/", "/", 2},
+    {"/", "/", NULL, 1},
+    {"dir", "/", "/dir", 32},
+    {"sub", "/dir", "/dir/sub", 32},
+    {"sub", "/dir", "/dir/sub", 9},
+    {"sub", "/dir", NULL, 8},
+    {"../home/../etc", "/usr/local", "/usr/etc", 32},
+    {"../home/../etc", "/tmp", "/etc", 5},
+    {"../../../", "/a/b", "/", 2},
+    {"/a//./b/../", "/ignored", "/a", 32},
+    {"./.hidden/.../", "/", "/.hidden/...", 32},
+    {"child", "/a//b/", "/a/b/child", 32},
+    {".", "/", "/", 2},
+    {"../home/../etc", "/tmp", NULL, 4},
+    {"child", "relative", NULL, 32},
+    {"", "/a", NULL, 32},
+    {"/", NULL, NULL, 1},
+};
+
+static void full_path(unsigned which) {
+    char buf[33] = {0};
+    size_t capacity = path_cases[which].capacity;
+    buf[capacity] = '#';
+    int result = fs_build_full_path(path_cases[which].path, path_cases[which].cwd,
+                                    buf, capacity);
+    CHECK(buf[capacity] == '#');
+    CHECK(calls == 0);
+    if (path_cases[which].expected) {
+        CHECK(result == 0);
+        CHECK(strcmp(buf, path_cases[which].expected) == 0);
+    } else {
+        CHECK(result == -1);
+    }
+}
+
 int main(void) {
     static const host_test_group_t groups[] = {
+        {"normalize path", full_path, HOST_TEST_COUNT(path_cases)},
+        {"child name (second block, short buffer, dot entries, past end, I/O error)", child_name, 5},
         {"directory arguments (null inode/name, file, unused, empty, empty name)", dir_arguments, 6},
         {"directory levels (direct/indirect/double: miss, first, last, scan)", dir_level, 12},
         {"directory exact names, max length, case, root inode zero", dir_names, 1},

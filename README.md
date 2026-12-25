@@ -1,9 +1,11 @@
 My operating system
 
-Run `./build.sh` from the repository root to build `casos` in that root and generate
-disassembly in `src/dissasm/`. If the boot image is mounted at `/mnt/casos`,
+Run `./build.sh` from the repository root to build `casos` there.
+Use `./build.sh --disassemble` to also generate disassembly in `src/dissasm/`.
+If the boot image is mounted at `/mnt/casos`,
 the script also copies the kernel into its boot directory. Run `./run.sh`
 or `./run.sh normal` to boot QEMU using the disk images in `src/`.
+Run `./run.sh kernel` to rebuild and boot the local kernel directly with the same disks, bypassing the boot image copy.
 Run `./run.sh gdbgui` to start QEMU paused and open gdbgui with kernel
 symbols. Use `continue` in GDB to boot. Stopping the gdbgui server stops QEMU.
 
@@ -26,6 +28,13 @@ After boot tests, the kernel starts the scheduler with IRQ0 at 100 Hz
 The kernel runs block-cache, filesystem, and scheduler tests on boot. Their
 cases live under `src/tests/`, with a shared runner in `src/tests.c`. Use a
 disposable writable ATA drive 1 for the disk-backed tests in QEMU.
+
+Run `make -C tests keyboard` for the standalone QEMU keyboard suite.
+It injects Set 1 bytes through the emulated keyboard controller and checks
+IRQ1 delivery, translation, modifiers, read boundaries, and queue overflow.
+The guest initializes its own keyboard queue, so it does not exercise the
+normal boot sequence. It prints a final pass count and fails the target if
+any case fails.
 
 Run `make -C tests scheduler` to run just the scheduler suite headlessly in
 QEMU without disk images. It uses the same cases as the boot suite. Cases in
